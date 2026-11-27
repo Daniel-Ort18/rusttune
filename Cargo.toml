@@ -8,5 +8,7 @@ axum = "0.8.9"
 dotenv = "0.15.0"
 eframe = "0.37.0"
 reqwest = { version = "0.13.5", features = ["json"] }
+rodio = { version = "0.23.0", features = ["mp3"] }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["full"] }
+yt-dlp = "2.10.0"
