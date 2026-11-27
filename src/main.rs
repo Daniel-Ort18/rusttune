@@ -1,6 +1,6 @@
-// src/main.rs
 mod app;
 mod media;
+mod setup;
 
 use app::RustTuneApp;
 use eframe::egui;
