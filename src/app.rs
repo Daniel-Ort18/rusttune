@@ -1,4 +1,6 @@
 // src/app.rs
+use crate::db::models::MediaItem;
+use crate::db::mongo::MongoClient;
 use crate::media::{descargar_audio, AudioDescargado, Reproductor};
 use crate::setup::{preparar_binarios, RutasBinarios};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -20,23 +22,40 @@ pub struct RustTuneApp {
     rx_descarga: Option<Receiver<Result<AudioDescargado, String>>>,
     mensaje_error: Option<String>,
 
-    // Estado del setup (descarga inicial de yt-dlp y ffmpeg).
+    // Setup de binarios (yt-dlp + ffmpeg).
     binarios_listos: bool,
     rx_setup: Option<Receiver<Result<RutasBinarios, String>>>,
     binarios: Option<RutasBinarios>,
+
+    // Conexión a MongoDB Atlas.
+    mongo_listo: bool,
+    rx_mongo: Option<Receiver<Result<MongoClient, String>>>,
+    mongo: Option<MongoClient>,
 }
 
 impl Default for RustTuneApp {
     fn default() -> Self {
         let reproductor = Reproductor::nuevo().ok();
 
-        // Lanzamos la preparación de binarios en un hilo aparte desde el arranque.
-        let (tx, rx) = mpsc::channel();
+        // --- Hilo 1: preparación de binarios (yt-dlp + ffmpeg) ---
+        // Usamos el runtime compartido para ejecutar la parte async.
+        let (tx_setup, rx_setup) = mpsc::channel();
         thread::spawn(move || {
-            let resultado = tokio::runtime::Runtime::new()
-                .map_err(|e| format!("Error al crear runtime: {e}"))
-                .and_then(|rt| rt.block_on(preparar_binarios()));
-            let _ = tx.send(resultado);
+            let resultado = crate::runtime().block_on(preparar_binarios());
+            let _ = tx_setup.send(resultado);
+        });
+
+        // --- Hilo 2: conexión a MongoDB Atlas ---
+        // Importante: también usa el runtime compartido. Si usara un runtime
+        // efímero, el driver perdería sus tareas en segundo plano al terminarlo.
+        let (tx_mongo, rx_mongo) = mpsc::channel();
+        thread::spawn(move || {
+            let resultado = crate::runtime().block_on(async {
+                let uri = std::env::var("MONGODB_URI")
+                    .map_err(|_| "Falta la variable MONGODB_URI en .env".to_string())?;
+                MongoClient::conectar(&uri).await
+            });
+            let _ = tx_mongo.send(resultado);
         });
 
         Self {
@@ -46,29 +65,49 @@ impl Default for RustTuneApp {
             rx_descarga: None,
             mensaje_error: None,
             binarios_listos: false,
-            rx_setup: Some(rx),
+            rx_setup: Some(rx_setup),
             binarios: None,
+            mongo_listo: false,
+            rx_mongo: Some(rx_mongo),
+            mongo: None,
         }
     }
 }
 
 impl eframe::App for RustTuneApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Primero revisamos si hay novedades de los hilos en segundo plano.
+        // Revisamos los canales antes de dibujar la UI para no bloquearla.
         self.poll_setup();
+        self.poll_mongo();
         self.poll_descarga();
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("🎵 RustTune");
             ui.separator();
 
-            // --- Estado de preparación de herramientas ---
-            if !self.binarios_listos {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Preparando herramientas (yt-dlp y ffmpeg)...");
-                });
-            }
+            // --- Estado de las conexiones en segundo plano ---
+            ui.horizontal(|ui| {
+                if self.binarios_listos {
+                    ui.colored_label(egui::Color32::GREEN, "✅ Herramientas listas");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Preparando herramientas...");
+                    });
+                }
+                ui.separator();
+                if self.mongo_listo {
+                    ui.colored_label(egui::Color32::GREEN, "✅ MongoDB conectado");
+                } else if self.rx_mongo.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Conectando a MongoDB...");
+                    });
+                } else {
+                    ui.colored_label(egui::Color32::YELLOW, "⚠ MongoDB no conectado");
+                }
+            });
+            ui.separator();
 
             // --- Entrada de URL ---
             ui.horizontal(|ui| {
@@ -76,7 +115,7 @@ impl eframe::App for RustTuneApp {
                 ui.text_edit_singleline(&mut self.url_input);
             });
 
-            // --- Botón de carga (deshabilitado hasta que los binarios estén listos) ---
+            // --- Botón de carga ---
             let puede_cargar = self.binarios_listos
                 && matches!(self.estado, EstadoReproduccion::Inactivo)
                 && !self.url_input.trim().is_empty();
@@ -114,7 +153,7 @@ impl eframe::App for RustTuneApp {
                 }
             });
 
-            // --- Estado de descarga en curso ---
+            // --- Estado de descarga ---
             if self.estado == EstadoReproduccion::Descargando {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -154,8 +193,8 @@ impl RustTuneApp {
 
     fn poll_setup(&mut self) {
         let Some(rx) = &self.rx_setup else { return };
-
-        match rx.try_recv() {
+        let resultado = rx.try_recv();
+        match resultado {
             Ok(Ok(rutas)) => {
                 self.binarios = Some(rutas);
                 self.binarios_listos = true;
@@ -174,15 +213,39 @@ impl RustTuneApp {
         }
     }
 
+    fn poll_mongo(&mut self) {
+        let Some(rx) = &self.rx_mongo else { return };
+        let resultado = rx.try_recv();
+        match resultado {
+            Ok(Ok(cliente)) => {
+                println!("✅ Conectado a MongoDB Atlas");
+                self.mongo = Some(cliente);
+                self.mongo_listo = true;
+                self.rx_mongo = None;
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error conectando a MongoDB: {e}"));
+                self.rx_mongo = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.mensaje_error =
+                    Some("El hilo de conexión a MongoDB terminó inesperadamente.".into());
+                self.rx_mongo = None;
+            }
+        }
+    }
+
     fn poll_descarga(&mut self) {
         if let Some(rx) = &self.rx_descarga {
             match rx.try_recv() {
                 Ok(Ok(audio)) => {
+                    // 1. Reproducir el audio.
                     if let Some(reproductor) = &self.reproductor {
                         match reproductor.reproducir(&audio.bytes) {
                             Ok(_) => {
                                 self.estado = EstadoReproduccion::Reproduciendo;
-                                println!("Reproduciendo: {}", audio.titulo);
+                                println!("🎵 Reproduciendo: {}", audio.titulo);
                             }
                             Err(e) => {
                                 self.mensaje_error = Some(e);
@@ -194,6 +257,34 @@ impl RustTuneApp {
                             Some("No hay dispositivo de audio disponible.".into());
                         self.estado = EstadoReproduccion::Inactivo;
                     }
+
+                    // 2. Insertar metadatos en MongoDB usando el runtime compartido.
+                    if let Some(mongo) = self.mongo.clone() {
+                        let url_original = self.url_input.clone();
+                        let titulo = audio.titulo.clone();
+                        let duracion = audio.duracion_segundos;
+
+                        crate::runtime().spawn(async move {
+                            let item = MediaItem {
+                                id: None,
+                                titulo: titulo.clone(),
+                                url_original,
+                                duracion_segundos: duracion,
+                                fuente: "youtube".to_string(),
+                            };
+                            match mongo.insertar_media(item).await {
+                                Ok(id) => println!(
+                                    "📥 Metadatos guardados en MongoDB (id: {id}) para: {titulo}"
+                                ),
+                                Err(e) => {
+                                    eprintln!("Error al guardar metadatos en MongoDB: {e}")
+                                }
+                            }
+                        });
+                    } else {
+                        println!("⚠ MongoDB no conectado; no se guardaron los metadatos.");
+                    }
+
                     self.rx_descarga = None;
                 }
                 Ok(Err(e)) => {
@@ -213,8 +304,7 @@ impl RustTuneApp {
 
         // Si el reproductor terminó la canción por sí solo, volvemos a "Inactivo".
         if let Some(reproductor) = &self.reproductor {
-            let vacio = reproductor.esta_vacio();
-            if self.estado == EstadoReproduccion::Reproduciendo && vacio {
+            if self.estado == EstadoReproduccion::Reproduciendo && reproductor.esta_vacio() {
                 self.estado = EstadoReproduccion::Inactivo;
             }
         }

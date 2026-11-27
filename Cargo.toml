@@ -5,8 +5,11 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
+bson = "3.1.0"
 dotenv = "0.15.0"
 eframe = "0.37.0"
+futures = "0.3.34"
+mongodb = "3.10.2"
 reqwest = { version = "0.13.5", features = ["json"] }
 rodio = { version = "0.23.0", features = ["mp3"] }
 serde = { version = "1.0.229", features = ["derive"] }

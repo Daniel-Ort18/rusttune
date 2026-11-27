@@ -8,21 +8,38 @@ use std::sync::Arc;
 /// Resultado de una descarga de audio.
 pub struct AudioDescargado {
     pub titulo: String,
+    pub duracion_segundos: Option<u64>, // Ahora guardamos la duración real
     pub bytes: Vec<u8>,
 }
 
 /// Descarga el audio de una URL usando el `yt-dlp` local y lo convierte a MP3.
 /// Es una función bloqueante; debe llamarse desde un hilo aparte.
 pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDescargado, String> {
-    // 1. Obtener el título (rápido, no descarga el audio).
-    let titulo_output = Command::new(&binarios.yt_dlp)
-        .args(["--get-title", url])
+    // 1. Obtener título y duración en una sola llamada a yt-dlp.
+    //    `--print` puede usarse varias veces: cada uno añade una línea al stdout.
+    let info_output = Command::new(&binarios.yt_dlp)
+        .args([
+            "--print", "%(title)s",
+            "--print", "%(duration)s",
+            url,
+        ])
         .output()
         .map_err(|e| format!("No se pudo ejecutar yt-dlp local: {e}"))?;
 
-    let titulo = String::from_utf8_lossy(&titulo_output.stdout).trim().to_string();
+    let stdout = String::from_utf8_lossy(&info_output.stdout);
+    let mut lineas = stdout.lines();
+    let titulo = lineas.next().unwrap_or("").trim().to_string();
+    let duracion_linea = lineas.next().unwrap_or("").trim();
+
+    // `duration` puede ser "NA" (transmisiones en vivo, contenido no disponible...).
+    // En ese caso, dejamos `None`.
+    let duracion_segundos = duracion_linea
+        .parse::<f64>()
+        .ok()
+        .map(|d| d.round() as u64);
+
     if titulo.is_empty() {
-        let stderr = String::from_utf8_lossy(&titulo_output.stderr);
+        let stderr = String::from_utf8_lossy(&info_output.stderr);
         return Err(format!("yt-dlp no devolvió título. Detalles: {stderr}"));
     }
 
@@ -70,7 +87,11 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
         .map_err(|e| format!("Error al leer el archivo generado: {e}"))?;
     let _ = std::fs::remove_file(&ruta_salida);
 
-    Ok(AudioDescargado { titulo, bytes })
+    Ok(AudioDescargado {
+        titulo,
+        duracion_segundos,
+        bytes,
+    })
 }
 
 /// Reproductor de audio con `rodio` (API 0.22+).
