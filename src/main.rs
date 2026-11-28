@@ -3,6 +3,7 @@ mod app;
 mod db;
 mod media;
 mod setup;
+mod shared;
 
 use app::RustTuneApp;
 use eframe::egui;

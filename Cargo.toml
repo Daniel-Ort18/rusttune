@@ -4,16 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 bson = "3.1.0"
 dotenv = "0.15.0"
 eframe = "0.37.0"
 futures = "0.3.34"
+futures-util = "0.3.34"
 mongodb = "3.10.2"
 reqwest = { version = "0.13.5", features = ["json"] }
 rodio = { version = "0.23.0", features = ["mp3"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = "0.30.0"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 yt-dlp = "2.10.0"

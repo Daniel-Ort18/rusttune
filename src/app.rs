@@ -4,11 +4,11 @@ use crate::db::mongo::MongoClient;
 use crate::db::supabase::SupabaseClientWrapper;
 use crate::media::{descargar_audio, AudioDescargado, Reproductor};
 use crate::setup::{preparar_binarios, RutasBinarios};
+use crate::shared::client::{ClienteWs, EventoControl, MensajeWs};
+use eframe::egui;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use uuid::Uuid;
-use eframe::egui;
-
 
 #[derive(PartialEq, Debug)]
 enum EstadoReproduccion {
@@ -23,6 +23,13 @@ enum EstadoUsuario {
     SinIdentificar,
     Registrando,
     Identificado,
+}
+
+#[derive(PartialEq, Debug)]
+enum EstadoWs {
+    Desconectado,
+    Conectando,
+    Conectado,
 }
 
 pub struct RustTuneApp {
@@ -52,11 +59,31 @@ pub struct RustTuneApp {
     usuario_id: Option<Uuid>,
     estado_usuario: EstadoUsuario,
     rx_usuario: Option<Receiver<Result<Uuid, String>>>,
+
+    // Escucha compartida (WebSocket + Supabase).
+    cliente_ws: Option<ClienteWs>,
+    rx_ws: Option<Receiver<MensajeWs>>,
+    rx_conexion_ws: Option<Receiver<Result<(ClienteWs, Receiver<MensajeWs>), String>>>,
+    session_id_actual: Option<Uuid>,
+    estado_ws: EstadoWs,
+    session_id_input: String,  // Para pegar el ID de una sesión a la que unirse
+    guest_username_input: String, // Para que el host invite a un guest por username
+    rx_crear_sesion: Option<Receiver<Result<Uuid, String>>>,
+    rx_invitar_guest: Option<Receiver<Result<(), String>>>,
 }
 
 impl Default for RustTuneApp {
     fn default() -> Self {
         let reproductor = Reproductor::nuevo().ok();
+
+        // --- Arrancar el servidor Axum en el runtime compartido ---
+        // Solo se arranca una vez; si ya está en marcha (por ejemplo, porque el
+        // usuario reabre la ventana sin cerrar la app), el segundo `bind` fallará.
+        crate::runtime().spawn(async {
+            if let Err(e) = crate::shared::server::iniciar_servidor(3000).await {
+                eprintln!("Error en el servidor WebSocket: {e}");
+            }
+        });
 
         // --- Hilo 1: preparación de binarios ---
         let (tx_setup, rx_setup) = mpsc::channel();
@@ -108,6 +135,15 @@ impl Default for RustTuneApp {
             usuario_id: None,
             estado_usuario: EstadoUsuario::SinIdentificar,
             rx_usuario: None,
+            cliente_ws: None,
+            rx_ws: None,
+            rx_conexion_ws: None,
+            session_id_actual: None,
+            estado_ws: EstadoWs::Desconectado,
+            session_id_input: String::new(),
+            guest_username_input: String::new(),
+            rx_crear_sesion: None,
+            rx_invitar_guest: None,
         }
     }
 }
@@ -119,6 +155,9 @@ impl eframe::App for RustTuneApp {
         self.poll_mongo();
         self.poll_supabase();
         self.poll_usuario();
+        self.poll_ws();
+        self.poll_crear_sesion();
+        self.poll_invitar_guest();
         self.poll_descarga();
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -127,7 +166,6 @@ impl eframe::App for RustTuneApp {
 
             // --- Indicadores de conexión ---
             ui.horizontal(|ui| {
-                // Herramientas
                 if self.binarios_listos {
                     ui.colored_label(egui::Color32::GREEN, "✅ Herramientas");
                 } else {
@@ -137,7 +175,6 @@ impl eframe::App for RustTuneApp {
                     });
                 }
                 ui.separator();
-                // MongoDB
                 if self.mongo_listo {
                     ui.colored_label(egui::Color32::GREEN, "✅ MongoDB");
                 } else if self.rx_mongo.is_some() {
@@ -149,7 +186,6 @@ impl eframe::App for RustTuneApp {
                     ui.colored_label(egui::Color32::YELLOW, "⚠ MongoDB");
                 }
                 ui.separator();
-                // Supabase
                 if self.supabase_listo {
                     ui.colored_label(egui::Color32::GREEN, "✅ Supabase");
                 } else if self.rx_supabase.is_some() {
@@ -163,7 +199,7 @@ impl eframe::App for RustTuneApp {
             });
             ui.separator();
 
-            // --- Identificación de usuario (para escucha compartida) ---
+            // --- Identificación de usuario ---
             if self.supabase_listo {
                 match self.estado_usuario {
                     EstadoUsuario::SinIdentificar => {
@@ -196,7 +232,16 @@ impl eframe::App for RustTuneApp {
                 ui.separator();
             }
 
-            // --- Entrada de URL ---
+            // --- Escucha compartida (solo si el usuario está identificado) ---
+            if self.estado_usuario == EstadoUsuario::Identificado {
+                ui.group(|ui| {
+                    ui.heading("🎧 Escucha compartida");
+                    self.ui_escucha_compartida(ui);
+                });
+                ui.separator();
+            }
+
+            // --- Entrada de URL y reproducción ---
             ui.horizontal(|ui| {
                 ui.label("URL:");
                 ui.text_edit_singleline(&mut self.url_input);
@@ -213,7 +258,6 @@ impl eframe::App for RustTuneApp {
                 self.iniciar_descarga();
             }
 
-            // --- Controles de reproducción ---
             ui.separator();
             ui.horizontal(|ui| {
                 if let Some(reproductor) = &self.reproductor {
@@ -222,12 +266,23 @@ impl eframe::App for RustTuneApp {
                             if ui.button("⏸ Pausar").clicked() {
                                 reproductor.pausar();
                                 self.estado = EstadoReproduccion::Pausado;
+                                // Avisar a los participantes de la sesión
+                                if self.estado_ws == EstadoWs::Conectado {
+                                    self.enviar_evento_ws(EventoControl::Pause {
+                                        posicion_segundos: 0.0,
+                                    });
+                                }
                             }
                         }
                         EstadoReproduccion::Pausado => {
                             if ui.button("▶ Reanudar").clicked() {
                                 reproductor.reanudar();
                                 self.estado = EstadoReproduccion::Reproduciendo;
+                                if self.estado_ws == EstadoWs::Conectado {
+                                    self.enviar_evento_ws(EventoControl::Play {
+                                        posicion_segundos: 0.0,
+                                    });
+                                }
                             }
                         }
                         _ => {}
@@ -254,6 +309,315 @@ impl eframe::App for RustTuneApp {
 }
 
 impl RustTuneApp {
+    /// Sub-sección de la UI para crear sesión, unirse o invitar a un guest.
+    fn ui_escucha_compartida(&mut self, ui: &mut egui::Ui) {
+        // --- Estado actual de la sesión ---
+        match self.session_id_actual {
+            Some(id) => {
+                ui.horizontal(|ui| {
+                    ui.label("Sesión activa:");
+                    ui.monospace(id.to_string());
+                });
+                ui.horizontal(|ui| {
+                    let texto_estado = match self.estado_ws {
+                        EstadoWs::Conectado => {
+                            egui::RichText::new("🔌 Conectado al WebSocket")
+                                .color(egui::Color32::GREEN)
+                        }
+                        EstadoWs::Conectando => {
+                            egui::RichText::new("⏳ Conectando al WebSocket...")
+                                .color(egui::Color32::YELLOW)
+                        }
+                        EstadoWs::Desconectado => {
+                            egui::RichText::new("⚪ Desconectado").color(egui::Color32::GRAY)
+                        }
+                    };
+                    ui.label(texto_estado);
+
+                    if self.estado_ws != EstadoWs::Desconectado
+                        && ui.button("Desconectar").clicked()
+                    {
+                        self.desconectar_ws();
+                    }
+                });
+
+                // --- Solo el host puede invitar a un guest (políticas RLS) ---
+                ui.horizontal(|ui| {
+                    ui.label("Invitar guest (username):");
+                    ui.text_edit_singleline(&mut self.guest_username_input);
+                    let puede_invitar = !self.guest_username_input.trim().is_empty()
+                        && self.rx_invitar_guest.is_none();
+                    if ui
+                        .add_enabled(puede_invitar, egui::Button::new("Invitar"))
+                        .clicked()
+                    {
+                        self.invitar_guest();
+                    }
+                });
+            }
+            None => {
+                // --- Sin sesión: crear o unirse ---
+                ui.horizontal(|ui| {
+                    if ui.button("🎬 Crear sesión como host").clicked() {
+                        self.crear_sesion();
+                    }
+                    if self.rx_crear_sesion.is_some() {
+                        ui.spinner();
+                        ui.label("Creando sesión...");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Unirse a sesión (ID):");
+                    ui.text_edit_singleline(&mut self.session_id_input);
+                    let puede_unirse = !self.session_id_input.trim().is_empty()
+                        && Uuid::parse_str(self.session_id_input.trim()).is_ok();
+                    if ui
+                        .add_enabled(puede_unirse, egui::Button::new("Unirse"))
+                        .clicked()
+                    {
+                        if let Ok(id) = Uuid::parse_str(self.session_id_input.trim()) {
+                            self.conectar_al_ws(id);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // ---------- Crear sesión (host) ----------
+
+    fn crear_sesion(&mut self) {
+        let Some(sb) = self.supabase.clone() else {
+            self.mensaje_error = Some("Supabase no conectado.".into());
+            return;
+        };
+        let Some(host_id) = self.usuario_id else {
+            self.mensaje_error = Some("Debes identificarte primero.".into());
+            return;
+        };
+
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            // `playlist_id` para la demo. En una versión completa sería el ObjectId
+            // de una playlist almacenada en MongoDB.
+            let playlist_id = "demo-playlist";
+            let resultado = sb.crear_sesion(playlist_id, host_id).await;
+            let _ = tx.send(resultado);
+        });
+        self.rx_crear_sesion = Some(rx);
+    }
+
+    fn poll_crear_sesion(&mut self) {
+        let Some(rx) = &self.rx_crear_sesion else { return };
+        let resultado = rx.try_recv();
+        match resultado {
+            Ok(Ok(id)) => {
+                println!("🎬 Sesión creada: {id}");
+                self.session_id_actual = Some(id);
+                self.rx_crear_sesion = None;
+                // Conectar al WebSocket automáticamente como host
+                self.conectar_al_ws(id);
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error al crear sesión: {e}"));
+                self.rx_crear_sesion = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.mensaje_error =
+                    Some("El hilo de creación de sesión terminó inesperadamente.".into());
+                self.rx_crear_sesion = None;
+            }
+        }
+    }
+
+    // ---------- Unirse a una sesión (guest) ----------
+
+    fn conectar_al_ws(&mut self, session_id: Uuid) {
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let resultado = crate::shared::client::conectar(session_id, 3000).await;
+            let _ = tx.send(resultado);
+        });
+        self.rx_conexion_ws = Some(rx);
+        self.session_id_actual = Some(session_id);
+        self.estado_ws = EstadoWs::Conectando;
+    }
+
+    fn poll_conexion_ws(&mut self) {
+        let Some(rx) = &self.rx_conexion_ws else { return };
+        let resultado = rx.try_recv();
+        match resultado {
+            Ok(Ok((cliente, rx_recv))) => {
+                println!("🔌 Conectado al WebSocket");
+                self.cliente_ws = Some(cliente);
+                self.rx_ws = Some(rx_recv);
+                self.estado_ws = EstadoWs::Conectado;
+                self.rx_conexion_ws = None;
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error conectando al WebSocket: {e}"));
+                self.estado_ws = EstadoWs::Desconectado;
+                self.session_id_actual = None;
+                self.rx_conexion_ws = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.mensaje_error =
+                    Some("El hilo de conexión WebSocket terminó inesperadamente.".into());
+                self.estado_ws = EstadoWs::Desconectado;
+                self.rx_conexion_ws = None;
+            }
+        }
+    }
+
+    fn desconectar_ws(&mut self) {
+        self.cliente_ws = None;
+        self.rx_ws = None;
+        self.session_id_actual = None;
+        self.estado_ws = EstadoWs::Desconectado;
+        println!("🔌 Desconectado del WebSocket");
+    }
+
+    // ---------- Enviar y recibir eventos ----------
+
+    fn enviar_evento_ws(&self, evento: EventoControl) {
+        let (Some(cliente), Some(sender_id)) = (&self.cliente_ws, self.usuario_id) else {
+            return;
+        };
+        cliente.enviar(sender_id, evento);
+    }
+
+    fn poll_ws(&mut self) {
+        // También revisamos si la conexión terminó de establecerse.
+        self.poll_conexion_ws();
+
+        let mut eventos_recibidos = Vec::new();
+        if let Some(rx) = &self.rx_ws {
+            while let Ok(msg) = rx.try_recv() {
+                eventos_recibidos.push(msg);
+            }
+        }
+
+        let Some(mi_id) = self.usuario_id else { return };
+
+        for msg in eventos_recibidos {
+            // Ignorar nuestros propios eventos (el broadcast los reenvía al emisor también).
+            if msg.sender_id == mi_id {
+                continue;
+            }
+            match msg.evento {
+                EventoControl::Play { .. } => {
+                    if let Some(rep) = &self.reproductor {
+                        rep.reanudar();
+                        self.estado = EstadoReproduccion::Reproduciendo;
+                    }
+                }
+                EventoControl::Pause { .. } => {
+                    if let Some(rep) = &self.reproductor {
+                        rep.pausar();
+                        self.estado = EstadoReproduccion::Pausado;
+                    }
+                }
+                EventoControl::Seek { .. } => {
+                    // (Opcional) Implementar seek con `Sink::try_seek`
+                }
+                EventoControl::TrackChange { url } => {
+                    println!("🎵 Cambio de pista remoto: {url}");
+                    self.url_input = url;
+                    self.iniciar_descarga();
+                }
+            }
+        }
+    }
+
+    // ---------- Invitar a un guest (solo host) ----------
+
+    fn invitar_guest(&mut self) {
+        let Some(sb) = self.supabase.clone() else { return };
+        let Some(session_id) = self.session_id_actual else { return };
+        let username = self.guest_username_input.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let resultado = async {
+                let user = sb
+                    .buscar_usuario_por_username(&username)
+                    .await?
+                    .ok_or_else(|| format!("El usuario '{username}' no existe"))?;
+                sb.asignar_guest(session_id, user.id).await
+            }
+            .await;
+            let _ = tx.send(resultado);
+        });
+        self.rx_invitar_guest = Some(rx);
+    }
+
+    fn poll_invitar_guest(&mut self) {
+        let Some(rx) = &self.rx_invitar_guest else { return };
+        let resultado = rx.try_recv();
+        match resultado {
+            Ok(Ok(())) => {
+                println!("✅ Guest invitado a la sesión");
+                self.guest_username_input.clear();
+                self.rx_invitar_guest = None;
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error al invitar guest: {e}"));
+                self.rx_invitar_guest = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.mensaje_error =
+                    Some("El hilo de invitación terminó inesperadamente.".into());
+                self.rx_invitar_guest = None;
+            }
+        }
+    }
+
+    // ---------- Identificación de usuario ----------
+
+    fn identificarme(&mut self) {
+        let Some(sb) = self.supabase.clone() else {
+            self.mensaje_error = Some("Supabase no conectado.".into());
+            return;
+        };
+        let username = self.username_input.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let resultado = async {
+                if let Some(user) = sb.buscar_usuario_por_username(&username).await? {
+                    return Ok::<Uuid, String>(user.id);
+                }
+                match sb.insertar_usuario(&username).await {
+                    Ok(id) => Ok(id),
+                    Err(_) => {
+                        if let Some(user) = sb.buscar_usuario_por_username(&username).await? {
+                            Ok(user.id)
+                        } else {
+                            Err("No se pudo crear ni encontrar el usuario".to_string())
+                        }
+                    }
+                }
+            }
+            .await;
+            let _ = tx.send(resultado);
+        });
+
+        self.rx_usuario = Some(rx);
+        self.estado_usuario = EstadoUsuario::Registrando;
+        self.mensaje_error = None;
+    }
+
+    // ---------- Polls existentes (sin cambios) ----------
+
     fn iniciar_descarga(&mut self) {
         let url = self.url_input.clone();
         let binarios = match &self.binarios {
@@ -272,46 +636,6 @@ impl RustTuneApp {
 
         self.rx_descarga = Some(rx);
         self.estado = EstadoReproduccion::Descargando;
-        self.mensaje_error = None;
-    }
-
-    /// Inicia el flujo de identificación: buscar o crear el usuario en Supabase.
-    fn identificarme(&mut self) {
-        let Some(sb) = self.supabase.clone() else {
-            self.mensaje_error = Some("Supabase no conectado.".into());
-            return;
-        };
-        let username = self.username_input.trim().to_string();
-        if username.is_empty() {
-            return;
-        }
-
-        let (tx, rx) = mpsc::channel();
-        crate::runtime().spawn(async move {
-            let resultado = async {
-                // 1. Intentar encontrar el usuario
-                if let Some(user) = sb.buscar_usuario_por_username(&username).await? {
-                    return Ok::<Uuid, String>(user.id);
-                }
-                // 2. Si no existe, crearlo
-                match sb.insertar_usuario(&username).await {
-                    Ok(id) => Ok(id),
-                    Err(_) => {
-                        // Posible race condition: alguien lo creó justo antes. Reintento.
-                        if let Some(user) = sb.buscar_usuario_por_username(&username).await? {
-                            Ok(user.id)
-                        } else {
-                            Err("No se pudo crear ni encontrar el usuario".to_string())
-                        }
-                    }
-                }
-            }
-            .await;
-            let _ = tx.send(resultado);
-        });
-
-        self.rx_usuario = Some(rx);
-        self.estado_usuario = EstadoUsuario::Registrando;
         self.mensaje_error = None;
     }
 
@@ -412,7 +736,6 @@ impl RustTuneApp {
         if let Some(rx) = &self.rx_descarga {
             match rx.try_recv() {
                 Ok(Ok(audio)) => {
-                    // 1. Reproducir
                     if let Some(reproductor) = &self.reproductor {
                         match reproductor.reproducir(&audio.bytes) {
                             Ok(_) => {
@@ -430,7 +753,6 @@ impl RustTuneApp {
                         self.estado = EstadoReproduccion::Inactivo;
                     }
 
-                    // 2. Insertar metadatos en MongoDB
                     if let Some(mongo) = self.mongo.clone() {
                         let url_original = self.url_input.clone();
                         let titulo = audio.titulo.clone();
@@ -454,6 +776,12 @@ impl RustTuneApp {
                         });
                     } else {
                         println!("⚠ MongoDB no conectado; no se guardaron metadatos.");
+                    }
+
+                    // Notificar a la sesión compartida el cambio de pista
+                    if self.estado_ws == EstadoWs::Conectado {
+                        let url_actual = self.url_input.clone();
+                        self.enviar_evento_ws(EventoControl::TrackChange { url: url_actual });
                     }
 
                     self.rx_descarga = None;
