@@ -4668,7 +4668,9 @@ dependencies = [
  "reqwest",
  "rodio",
  "serde",
+ "serde_json",
  "tokio",
+ "uuid",
  "yt-dlp",
 ]
 
