@@ -97,7 +97,7 @@ impl MongoClient {
     }
 
     pub async fn listar_playlists(&self) -> Result<Vec<Playlist>, String> {
-        let mut cursor = self
+        let cursor = self
             .playlist_collection()
             .find(doc! {})
             .await
@@ -146,22 +146,14 @@ impl MongoClient {
         Ok(())
     }
 
-    /// Obtiene el primer `MediaItem` de una playlist (resolviendo el primer ID
-    /// de `media_ids`). Devuelve `None` si la playlist está vacía o no existe.
-    pub async fn obtener_primer_media_de_playlist(
+    /// Obtiene un MediaItem por su ObjectId.
+    pub async fn obtener_media_por_id(
         &self,
         id: &ObjectId,
     ) -> Result<Option<MediaItem>, String> {
-        let playlist = match self.obtener_playlist(id).await? {
-            Some(p) => p,
-            None => return Ok(None),
-        };
-        let Some(primer_id) = playlist.media_ids.first() else {
-            return Ok(None);
-        };
         self.media_collection()
-            .find_one(doc! { "_id": primer_id })
+            .find_one(doc! { "_id": id })
             .await
-            .map_err(|e| format!("Error al obtener primer media: {e}"))
+            .map_err(|e| format!("Error al obtener media: {e}"))
     }
 }

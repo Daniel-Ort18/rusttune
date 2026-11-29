@@ -146,117 +146,64 @@ impl SupabaseClientWrapper {
             .ok_or_else(|| "Supabase no devolvió la sesión creada".to_string())
     }
 
-    /// Obtiene una sesión por su id.
-    pub async fn obtener_sesion(
-        &self,
-        session_id: Uuid,
-    ) -> Result<Option<SharedSession>, String> {
-        let url = format!(
-            "{}?id=eq.{}&select=*",
-            self.endpoint("shared_sessions"),
-            session_id
-        );
-        let resp = self
-            .request(self.http.get(url))
-            .send()
-            .await
-            .map_err(|e| format!("Error de red al obtener sesión: {e}"))?;
-
-        let rows: Vec<SharedSession> = self
-            .manejar_respuesta(resp, "SELECT shared_sessions")
-            .await?;
-        Ok(rows.into_iter().next())
-    }
-
-    /// Asigna un guest a una sesión (solo el host debería hacerlo según las políticas).
-    pub async fn asignar_guest(
-        &self,
-        session_id: Uuid,
-        guest_id: Uuid,
-    ) -> Result<(), String> {
-        let url = format!(
-            "{}?id=eq.{}",
-            self.endpoint("shared_sessions"),
-            session_id
-        );
-        let resp = self
-            .request(self.http.patch(url))
-            .json(&serde_json::json!({ "guest_id": guest_id }))
-            .send()
-            .await
-            .map_err(|e| format!("Error de red al asignar guest: {e}"))?;
-
+        /// Asigna un guest y pone status='invited' (notificación pendiente).
+    pub async fn asignar_guest(&self, session_id: Uuid, guest_id: Uuid) -> Result<(), String> {
+        let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
+        let resp = self.request(self.http.patch(url))
+            .json(&serde_json::json!({ "guest_id": guest_id, "status": "invited" }))
+            .send().await.map_err(|e| format!("Error de red: {e}"))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Supabase PATCH guest ({status}): {body}"));
+            let s = resp.status(); let b = resp.text().await.unwrap_or_default();
+            return Err(format!("Supabase PATCH invite ({s}): {b}"));
         }
         Ok(())
     }
 
-    /// Actualiza el estado de una sesión (active/finished/cancelled).
-    pub async fn actualizar_estado_sesion(
-        &self,
-        session_id: Uuid,
-        nuevo_estado: &str,
-    ) -> Result<(), String> {
+    /// Lista las sesiones activas donde el usuario es host o guest.
+    pub async fn listar_sesiones_usuario(&self, user_id: Uuid) -> Result<Vec<SharedSession>, String> {
         let url = format!(
-            "{}?id=eq.{}",
-            self.endpoint("shared_sessions"),
-            session_id
+            "{}?or=(host_id.eq.{},guest_id.eq.{})&status=eq.active&select=*&order=created_at.desc",
+            self.endpoint("shared_sessions"), user_id, user_id
         );
-        let resp = self
-            .request(self.http.patch(url))
-            .json(&serde_json::json!({ "status": nuevo_estado }))
-            .send()
-            .await
-            .map_err(|e| format!("Error de red al actualizar estado: {e}"))?;
+        let resp = self.request(self.http.get(url)).send().await
+            .map_err(|e| format!("Error de red: {e}"))?;
+        self.manejar_respuesta(resp, "SELECT sessions").await
+    }
 
+    /// Lista las invitaciones pendientes (status='invited') para el usuario.
+    pub async fn listar_invitaciones_pendientes(&self, user_id: Uuid) -> Result<Vec<SharedSession>, String> {
+        let url = format!(
+            "{}?guest_id=eq.{}&status=eq.invited&select=*",
+            self.endpoint("shared_sessions"), user_id
+        );
+        let resp = self.request(self.http.get(url)).send().await
+            .map_err(|e| format!("Error de red: {e}"))?;
+        self.manejar_respuesta(resp, "SELECT invitations").await
+    }
+
+    /// Acepta una invitación: status → 'active'.
+    pub async fn aceptar_invitacion(&self, session_id: Uuid) -> Result<(), String> {
+        let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
+        let resp = self.request(self.http.patch(url))
+            .json(&serde_json::json!({ "status": "active" }))
+            .send().await.map_err(|e| format!("Error de red: {e}"))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Supabase PATCH status ({status}): {body}"));
+            let s = resp.status(); let b = resp.text().await.unwrap_or_default();
+            return Err(format!("Supabase PATCH accept ({s}): {b}"));
         }
         Ok(())
     }
 
-    /// Elimina una sesión por su id.
-    pub async fn eliminar_sesion(&self, session_id: Uuid) -> Result<(), String> {
-        let url = format!(
-            "{}?id=eq.{}",
-            self.endpoint("shared_sessions"),
-            session_id
-        );
-        let resp = self
-            .request(self.http.delete(url))
-            .send()
-            .await
-            .map_err(|e| format!("Error de red al eliminar sesión: {e}"))?;
-
+    /// Rechaza una invitación: status → 'cancelled' y limpia guest_id.
+    pub async fn rechazar_invitacion(&self, session_id: Uuid) -> Result<(), String> {
+        let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
+        let resp = self.request(self.http.patch(url))
+            .json(&serde_json::json!({ "status": "cancelled", "guest_id": serde_json::Value::Null }))
+            .send().await.map_err(|e| format!("Error de red: {e}"))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Supabase DELETE ({status}): {body}"));
+            let s = resp.status(); let b = resp.text().await.unwrap_or_default();
+            return Err(format!("Supabase PATCH reject ({s}): {b}"));
         }
         Ok(())
     }
-
-    /// Lista las sesiones creadas por un host (más recientes primero).
-    pub async fn listar_sesiones_host(
-        &self,
-        host_id: Uuid,
-    ) -> Result<Vec<SharedSession>, String> {
-        let url = format!(
-            "{}?host_id=eq.{}&select=*&order=created_at.desc",
-            self.endpoint("shared_sessions"),
-            host_id
-        );
-        let resp = self
-            .request(self.http.get(url))
-            .send()
-            .await
-            .map_err(|e| format!("Error de red al listar sesiones: {e}"))?;
-
-        self.manejar_respuesta(resp, "SELECT shared_sessions").await
     }
-}
