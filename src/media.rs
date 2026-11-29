@@ -11,6 +11,32 @@ pub struct AudioDescargado {
     pub duracion_segundos: Option<u64>, // Ahora guardamos la duración real
     pub bytes: Vec<u8>,
 }
+/// Obtiene solo los metadatos (título, duración) sin descargar el audio.
+pub fn obtener_metadatos(
+    url: &str,
+    binarios: &RutasBinarios,
+) -> Result<(String, Option<u64>), String> {
+    let output = Command::new(&binarios.yt_dlp)
+        .args(["--print", "%(title)s", "--print", "%(duration)s", url])
+        .output()
+        .map_err(|e| format!("Error al ejecutar yt-dlp: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lineas = stdout.lines();
+    let titulo = lineas.next().unwrap_or("").trim().to_string();
+    let duracion = lineas
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|d| d.round() as u64);
+    if titulo.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp no devolvió título: {stderr}"));
+    }
+    Ok((titulo, duracion))
+}
+
 
 /// Descarga el audio de una URL usando el `yt-dlp` local y lo convierte a MP3.
 /// Es una función bloqueante; debe llamarse desde un hilo aparte.
@@ -109,6 +135,14 @@ impl Reproductor {
             _stream: stream,
             player,
         })
+    }
+        /// Intenta buscar una posición en segundos en la fuente actual.
+    /// Devuelve `Ok(())` aunque el códec no soporte seek (falla silenciosamente).
+    pub fn buscar(&self, segundos: f64) -> Result<(), String> {
+        use std::time::Duration;
+        self.player
+            .try_seek(Duration::from_secs_f64(segundos.max(0.0)))
+            .map_err(|e| format!("Seek falló: {e}"))
     }
 
     pub fn reproducir(&self, bytes: &[u8]) -> Result<(), String> {

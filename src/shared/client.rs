@@ -3,7 +3,6 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
-/// Eventos de control que se sincronizan entre los participantes.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "tipo")]
 pub enum EventoControl {
@@ -11,17 +10,20 @@ pub enum EventoControl {
     Pause { posicion_segundos: f64 },
     Seek { posicion_segundos: f64 },
     TrackChange { url: String },
+    /// Estado completo enviado por el servidor al conectarse y periódicamente por el host.
+    SyncState {
+        url: Option<String>,
+        position_seconds: f64,
+        is_playing: bool,
+    },
 }
 
-/// Envoltorio con el emisor del evento, para que el receptor pueda
-/// filtrar sus propios mensajes y evitar bucles de eco.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MensajeWs {
     pub sender_id: Uuid,
     pub evento: EventoControl,
 }
 
-/// Handle que la UI usa para enviar eventos al servidor.
 pub struct ClienteWs {
     tx_envio: tokio::sync::mpsc::UnboundedSender<MensajeWs>,
 }
