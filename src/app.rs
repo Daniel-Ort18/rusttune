@@ -24,8 +24,12 @@ enum EstadoUsuario { SinIdentificar, Registrando, Identificado }
 #[derive(PartialEq, Debug)]
 enum EstadoWs { Desconectado, Conectando, Conectado }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum PanelTab { Reproduccion, Playlists, Compartida, Cuenta }
+
 pub struct RustTuneApp {
     url_input: String,
+    titulo_actual: Option<String>,
     estado: EstadoReproduccion,
     reproductor: Option<Reproductor>,
     rx_descarga: Option<Receiver<Result<(AudioDescargado, OrigenCarga), String>>>,
@@ -100,6 +104,10 @@ pub struct RustTuneApp {
     ultimo_poll_sesiones: Option<Instant>,
     rx_aceptar_invitacion: Option<Receiver<Result<Uuid, String>>>,
     rx_rechazar_invitacion: Option<Receiver<Result<Uuid, String>>>,
+    skin_main: Option<egui::TextureHandle>,
+    skin_buttons: Option<egui::TextureHandle>,
+    skin_playlist: Option<egui::TextureHandle>,
+    panel_tab: PanelTab,
 }
 
 impl Default for RustTuneApp {
@@ -137,6 +145,7 @@ impl Default for RustTuneApp {
 
         Self {
             url_input: String::new(),
+            titulo_actual: None,
             estado: EstadoReproduccion::Inactivo,
             reproductor,
             rx_descarga: None,
@@ -193,12 +202,32 @@ impl Default for RustTuneApp {
             ultimo_poll_sesiones: None,
             rx_aceptar_invitacion: None,
             rx_rechazar_invitacion: None,
+            skin_main: None,
+            skin_buttons: None,
+            skin_playlist: None,
+            panel_tab: PanelTab::Reproduccion,
         }
+    }
+}
+
+impl RustTuneApp {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let font_error = configurar_fuente_times_new_roman(ctx).err();
+        let mut app = Self::default();
+        if let Some(error) = font_error {
+            eprintln!("{error}");
+            app.mensaje_error = Some(error);
+        }
+        app
     }
 }
 
 impl eframe::App for RustTuneApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.cargar_skin(&ctx);
+        configurar_visuales_gothamp(&ctx);
+
         self.poll_setup();
         self.poll_mongo();
         self.poll_supabase();
@@ -219,201 +248,240 @@ impl eframe::App for RustTuneApp {
         self.poll_aceptar_invitacion();
         self.poll_rechazar_invitacion();
         self.sync_periodico_host();
+        ctx.request_repaint_after(Duration::from_millis(250));
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("🎵 RustTune");
-            ui.separator();
-
-            // Indicadores
-            ui.horizontal(|ui| {
-                if self.binarios_listos {
-                    ui.colored_label(egui::Color32::GREEN, "✅ Herramientas");
-                } else { ui.horizontal(|ui| { ui.spinner(); ui.label("Herramientas..."); }); }
-                ui.separator();
-                if self.mongo_listo { ui.colored_label(egui::Color32::GREEN, "✅ MongoDB"); }
-                else if self.rx_mongo.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label("MongoDB..."); }); }
-                else { ui.colored_label(egui::Color32::YELLOW, "⚠ MongoDB"); }
-                ui.separator();
-                if self.supabase_listo { ui.colored_label(egui::Color32::GREEN, "✅ Supabase"); }
-                else if self.rx_supabase.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label("Supabase..."); }); }
-                else { ui.colored_label(egui::Color32::YELLOW, "⚠ Supabase"); }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.set_width(280.0);
+                self.ui_skin_player(ui);
+                self.ui_playlist_workspace(ui);
             });
-            ui.separator();
+    }
+}
 
-            // Identificación
-            if self.supabase_listo {
-                match self.estado_usuario {
-                    EstadoUsuario::SinIdentificar => {
-                        ui.horizontal(|ui| {
-                            ui.label("Tu nombre:");
-                            ui.text_edit_singleline(&mut self.username_input);
-                            let ok = !self.username_input.trim().is_empty();
-                            if ui.add_enabled(ok, egui::Button::new("Identificarme")).clicked() {
-                                self.identificarme();
-                            }
-                        });
-                    }
-                    EstadoUsuario::Registrando => { ui.horizontal(|ui| { ui.spinner(); ui.label("Registrando..."); }); }
-                    EstadoUsuario::Identificado => {
-                        let id_short = self.usuario_id.map(|id| id.to_string().chars().take(8).collect::<String>()).unwrap_or_default();
-                        ui.colored_label(egui::Color32::GREEN, format!("👤 {} ({})", self.username_input, id_short));
-                    }
+impl RustTuneApp {
+    fn cargar_skin(&mut self, ctx: &egui::Context) {
+        if self.skin_main.is_none() {
+            let image = decodificar_bmp(include_bytes!("../assets/gothamp/main.bmp"), false)
+                .expect("El fondo principal de Gothamp debe ser un BMP válido");
+            self.skin_main = Some(ctx.load_texture("gothamp-main", image, egui::TextureOptions::NEAREST));
+        }
+        if self.skin_buttons.is_none() {
+            let image = decodificar_bmp(include_bytes!("../assets/gothamp/cbuttons.bmp"), true)
+                .expect("Los botones de Gothamp deben ser un BMP válido");
+            self.skin_buttons = Some(ctx.load_texture("gothamp-buttons", image, egui::TextureOptions::NEAREST));
+        }
+        if self.skin_playlist.is_none() {
+            let image = decodificar_bmp(include_bytes!("../assets/gothamp/pledit.bmp"), false)
+                .expect("La ventana de playlist de Gothamp debe ser un BMP válido");
+            self.skin_playlist = Some(ctx.load_texture("gothamp-playlist", image, egui::TextureOptions::NEAREST));
+        }
+    }
+
+    fn ui_skin_player(&mut self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(275.0, 116.0), egui::Sense::hover());
+        let Some(main) = &self.skin_main else { return };
+        let painter = ui.painter_at(rect);
+        painter.image(
+            main.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+
+        let title = self.titulo_actual.as_deref().or_else(|| self.url_input.rsplit('/').next())
+            .filter(|part| !part.is_empty())
+            .unwrap_or("RUSTTUNE // GOTHAMP");
+        painter.text(
+            rect.min + egui::vec2(114.0, 31.0),
+            egui::Align2::LEFT_CENTER,
+            title.chars().take(17).collect::<String>(),
+            egui::FontId::proportional(8.0),
+            egui::Color32::from_rgb(220, 48, 54),
+        );
+        painter.text(
+            rect.min + egui::vec2(15.0, 51.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{} / {}", format_tiempo(self.posicion_actual()), format_tiempo(self.duracion_actual)),
+            egui::FontId::proportional(8.0),
+            egui::Color32::from_rgb(225, 225, 225),
+        );
+
+        if let Some(buttons_id) = self.skin_buttons.as_ref().map(egui::TextureHandle::id) {
+            let mut action = None;
+            for (index, x) in [11.0, 42.0, 73.0, 105.0, 137.0, 167.0].into_iter().enumerate() {
+                let button_rect = egui::Rect::from_min_size(rect.min + egui::vec2(x, 86.0), egui::vec2(22.0, 18.0));
+                let response = ui.interact(
+                    button_rect,
+                    ui.scope_id().with(("gothamp-button", index)),
+                    egui::Sense::click(),
+                );
+                let row = if response.hovered() || response.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+                let uv = egui::Rect::from_min_max(
+                    egui::pos2(index as f32 * 22.0 / 133.0, row * 0.5),
+                    egui::pos2((index as f32 * 22.0 + 22.0) / 133.0, (row + 1.0) * 0.5),
+                );
+                painter.image(buttons_id, button_rect, uv, egui::Color32::WHITE);
+                if response.clicked() {
+                    action = Some(index);
                 }
-                ui.separator();
             }
+            if let Some(index) = action {
+                self.accion_boton_skin(index);
+            }
+        }
 
-            // Feature 7: invitaciones pendientes
-            if !self.invitaciones_pendientes.is_empty() {
-                ui.group(|ui| {
-                    ui.colored_label(egui::Color32::YELLOW, "📬 Invitaciones pendientes");
-                    for inv in self.invitaciones_pendientes.clone() {
-                        let corta = inv.id.to_string().chars().take(8).collect::<String>();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Sesión {}...", corta));
-                            if ui.add_enabled(self.rx_aceptar_invitacion.is_none(), egui::Button::new("✅ Aceptar")).clicked() {
-                                self.aceptar_invitacion(inv.id);
-                            }
-                            if ui.add_enabled(self.rx_rechazar_invitacion.is_none(), egui::Button::new("❌ Rechazar")).clicked() {
-                                self.rechazar_invitacion(inv.id);
-                            }
-                        });
+        let close_rect = egui::Rect::from_min_size(rect.min + egui::vec2(263.0, 0.0), egui::vec2(12.0, 13.0));
+        if ui.interact(close_rect, ui.scope_id().with("gothamp-close"), egui::Sense::click()).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        let drag_rect = egui::Rect::from_min_size(rect.min + egui::vec2(20.0, 0.0), egui::vec2(230.0, 15.0));
+        let drag = ui.interact(drag_rect, ui.scope_id().with("gothamp-drag"), egui::Sense::drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        for (index, x) in [216.0, 241.0].into_iter().enumerate() {
+            let panel_rect = egui::Rect::from_min_size(rect.min + egui::vec2(x, 87.0), egui::vec2(22.0, 18.0));
+            let response = ui.interact(panel_rect, ui.scope_id().with(("gothamp-panel", index)), egui::Sense::click());
+            let response = response.on_hover_text(if index == 0 { "Listas" } else { "Escucha compartida" });
+            if response.clicked() {
+                self.panel_tab = if index == 0 { PanelTab::Playlists } else { PanelTab::Compartida };
+            }
+        }
+    }
+
+    fn ui_playlist_workspace(&mut self, ui: &mut egui::Ui) {
+        let (header_rect, _) = ui.allocate_exact_size(egui::vec2(280.0, 20.0), egui::Sense::hover());
+        if let Some(texture) = &self.skin_playlist {
+            ui.painter().image(
+                texture.id(),
+                header_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 20.0 / 257.0)),
+                egui::Color32::WHITE,
+            );
+            let title_patch = egui::Rect::from_min_size(
+                header_rect.min + egui::vec2(58.0, 0.0),
+                egui::vec2(38.0, 20.0),
+            );
+            ui.painter().image(
+                texture.id(),
+                title_patch,
+                egui::Rect::from_min_max(
+                    egui::pos2(5.0 / 280.0, 0.0),
+                    egui::pos2(35.0 / 280.0, 20.0 / 257.0),
+                ),
+                egui::Color32::WHITE,
+            );
+            ui.painter().text(
+                title_patch.center(),
+                egui::Align2::CENTER_CENTER,
+                "LISTAS",
+                egui::FontId::proportional(8.0),
+                egui::Color32::WHITE,
+            );
+        }
+
+        egui::Frame::NONE
+            .fill(egui::Color32::BLACK)
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(116, 22, 29)))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (PanelTab::Reproduccion, "REPRO"),
+                        (PanelTab::Playlists, "LISTAS"),
+                        (PanelTab::Compartida, "COMPARTIR"),
+                        (PanelTab::Cuenta, "CUENTA"),
+                    ] {
+                        let selected = self.panel_tab == tab;
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.panel_tab = tab;
+                        }
                     }
                 });
                 ui.separator();
-            }
 
-            // Playlists
-            if self.mongo_listo && self.estado_usuario == EstadoUsuario::Identificado {
-                ui.group(|ui| {
-                    ui.heading("🎼 Mis Playlists");
-                    self.ui_playlists(ui);
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(330.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.panel_tab {
+                        PanelTab::Reproduccion => self.ui_reproduccion(ui),
+                        PanelTab::Playlists => self.ui_playlist_tab(ui),
+                        PanelTab::Compartida => self.ui_compartida_tab(ui),
+                        PanelTab::Cuenta => self.ui_cuenta_tab(ui),
+                    });
+
                 ui.separator();
-            }
-
-            // Feature 6: sesiones existentes
-            if self.supabase_listo && self.estado_usuario == EstadoUsuario::Identificado {
-                ui.group(|ui| {
-                    ui.heading("📋 Mis Sesiones");
-                    self.ui_sesiones_existentes(ui);
-                });
-                ui.separator();
-            }
-
-            // Escucha compartida
-            if self.estado_usuario == EstadoUsuario::Identificado && self.mongo_listo {
-                ui.group(|ui| {
-                    ui.heading("🎧 Escucha compartida");
-                    self.ui_escucha_compartida(ui);
-                });
-                ui.separator();
-            }
-
-            // URL y reproducción
-            ui.horizontal(|ui| {
-                ui.label("URL:");
-                ui.text_edit_singleline(&mut self.url_input);
+                if let Some(error) = &self.mensaje_error {
+                    ui.colored_label(egui::Color32::from_rgb(226, 49, 56), error);
+                } else {
+                    ui.label(egui::RichText::new("RUSTTUNE // LISTO").color(egui::Color32::from_rgb(149, 149, 149)));
+                }
             });
+    }
+
+    fn ui_reproduccion(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("FUENTE / URL").color(egui::Color32::from_rgb(220, 48, 54)));
+        ui.horizontal(|ui| {
+            let input_width = (ui.available_width() - 54.0).max(80.0);
+            ui.add_sized(
+                egui::vec2(input_width, 22.0),
+                egui::TextEdit::singleline(&mut self.url_input).hint_text("https://..."),
+            );
             let puede_cargar = self.binarios_listos
                 && matches!(self.estado, EstadoReproduccion::Inactivo)
                 && !self.url_input.trim().is_empty();
-            if ui.add_enabled(puede_cargar, egui::Button::new("Cargar y Reproducir")).clicked() {
+            if ui.add_enabled(puede_cargar, egui::Button::new("CARGAR")).clicked() {
                 self.iniciar_descarga(OrigenCarga::Local);
             }
+        });
 
-            // Controles de reproducción
-            ui.separator();
+        ui.horizontal(|ui| {
+            let estado = match self.estado {
+                EstadoReproduccion::Inactivo => "DETENIDO",
+                EstadoReproduccion::Descargando => "DESCARGANDO",
+                EstadoReproduccion::Reproduciendo => "REPRODUCIENDO",
+                EstadoReproduccion::Pausado => "EN PAUSA",
+            };
+            ui.label(egui::RichText::new(estado).color(egui::Color32::from_rgb(220, 48, 54)));
+            if !self.binarios_listos {
+                ui.label("INICIANDO HERRAMIENTAS...");
+            }
+        });
+
+        if self.estado == EstadoReproduccion::Descargando {
             ui.horizontal(|ui| {
-                if let Some(rep) = &self.reproductor {
-                    match self.estado {
-                        EstadoReproduccion::Reproduciendo => {
-                            if ui.button("⏸ Pausar").clicked() {
-                                rep.pausar();
-                                if let Some(t) = self.tiempo_inicio_play.take() {
-                                    self.posicion_base += t.elapsed().as_secs_f64();
-                                }
-                                self.estado = EstadoReproduccion::Pausado;
-                                if self.estado_ws == EstadoWs::Conectado {
-                                    self.enviar_evento_ws(EventoControl::Pause { posicion_segundos: self.posicion_actual() });
-                                }
-                            }
-                        }
-                        EstadoReproduccion::Pausado => {
-                            if ui.button("▶ Reanudar").clicked() {
-                                rep.reanudar();
-                                self.tiempo_inicio_play = Some(Instant::now());
-                                self.estado = EstadoReproduccion::Reproduciendo;
-                                if self.estado_ws == EstadoWs::Conectado {
-                                    self.enviar_evento_ws(EventoControl::Play { posicion_segundos: self.posicion_actual() });
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    if ui.button("⏹ Detener").clicked() {
-                        rep.detener();
-                        self.estado = EstadoReproduccion::Inactivo;
-                        self.posicion_base = 0.0;
-                        self.tiempo_inicio_play = None;
-                        self.duracion_actual = 0.0;
-                        self.seek_pos = 0.0;
-                    }
-                }
+                ui.spinner();
+                ui.label("Descargando audio...");
             });
-
-            // Controles de playlist (siguiente/anterior/salir)
-            if let Some(pid) = self.playlist_reproduciendo {
-                let nom = self.playlists.iter().find(|p| p.id == Some(pid))
-                    .map(|p| p.nombre.clone()).unwrap_or_default();
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_BLUE, format!("🎵 Playlist: {}", nom));
-                    let cargando = self.rx_cargar_media_playlist.is_some();
-                    if ui.add_enabled(!cargando, egui::Button::new("⏮ Anterior")).clicked() {
-                        self.anterior_cancion();
-                    }
-                    if ui.add_enabled(!cargando, egui::Button::new("⏭ Siguiente")).clicked() {
-                        self.siguiente_cancion();
-                    }
-                    // Controles de playlist (siguiente/anterior/salir)
-                    if let Some(pid) = self.playlist_reproduciendo {
-                        let nom = self.playlists.iter().find(|p| p.id == Some(pid))
-                        .map(|p| p.nombre.clone()).unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::LIGHT_BLUE, format!("🎵 Playlist: {}", nom));
-                        let cargando = self.rx_cargar_media_playlist.is_some();
-                        if ui.add_enabled(!cargando, egui::Button::new("⏮ Anterior")).clicked() {
-                            self.anterior_cancion();
-                        }
-                        if ui.add_enabled(!cargando, egui::Button::new("⏭ Siguiente")).clicked() {
-                            self.siguiente_cancion();
-                        }
-                        if ui.button("🚪 Salir de playlist").clicked() {
-                            self.salir_de_playlist();
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.loop_playlist, "🔁 Bucle");
-                    });
-                }
+        }
+        if self.rx_cargar_media_playlist.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Cargando canción de la lista...");
             });
         }
 
-            // Seek bar
-            if self.duracion_actual > 0.0 && matches!(self.estado, EstadoReproduccion::Reproduciendo | EstadoReproduccion::Pausado) {
-                ui.separator();
-                if !self.arrastrando_seek {
-                    self.seek_pos = self.posicion_actual().min(self.duracion_actual);
-                }
-                let posicion = self.posicion_actual();
-                let duracion = self.duracion_actual;
-                let resp = ui.add(
-                    egui::Slider::new(&mut self.seek_pos, 0.0..=duracion)
-                        .show_value(false)
-                        .text(format!("{} / {}",
-                            format_tiempo(posicion),
-                            format_tiempo(duracion)))
+        if self.duracion_actual > 0.0
+            && matches!(self.estado, EstadoReproduccion::Reproduciendo | EstadoReproduccion::Pausado)
+        {
+            if !self.arrastrando_seek {
+                self.seek_pos = self.posicion_actual().min(self.duracion_actual);
+            }
+            ui.horizontal(|ui| {
+                ui.label(format_tiempo(self.posicion_actual()));
+                let slider_width = (ui.available_width() - 42.0).max(80.0);
+                let response = ui.add_sized(
+                    egui::vec2(slider_width, 18.0),
+                    egui::Slider::new(&mut self.seek_pos, 0.0..=self.duracion_actual)
+                        .show_value(false),
                 );
-                self.arrastrando_seek = resp.dragged();
-                if resp.drag_stopped() {
+                ui.label(format_tiempo(self.duracion_actual));
+                self.arrastrando_seek = response.dragged();
+                if response.drag_stopped() {
                     if let Some(rep) = &self.reproductor {
                         let _ = rep.buscar(self.seek_pos);
                         self.posicion_base = self.seek_pos;
@@ -422,25 +490,198 @@ impl eframe::App for RustTuneApp {
                         }
                     }
                     if self.estado_ws == EstadoWs::Conectado {
-                        self.enviar_evento_ws(EventoControl::Seek { posicion_segundos: self.seek_pos });
+                        self.enviar_evento_ws(EventoControl::Seek {
+                            posicion_segundos: self.seek_pos,
+                        });
+                    }
+                }
+            });
+        }
+
+        if let Some(playlist_id) = self.playlist_reproduciendo {
+            let nombre = self.playlists.iter()
+                .find(|playlist| playlist.id == Some(playlist_id))
+                .map(|playlist| playlist.nombre.clone())
+                .unwrap_or_else(|| "LISTA".to_string());
+            ui.separator();
+            ui.label(egui::RichText::new(format!("COLA // {nombre}")).color(egui::Color32::from_rgb(220, 48, 54)));
+            ui.horizontal(|ui| {
+                let cargando = self.rx_cargar_media_playlist.is_some();
+                if ui.add_enabled(!cargando, egui::Button::new("ANT.")).clicked() {
+                    self.anterior_cancion();
+                }
+                if ui.add_enabled(!cargando, egui::Button::new("SIG.")).clicked() {
+                    self.siguiente_cancion();
+                }
+                if ui.button("SALIR").clicked() {
+                    self.salir_de_playlist();
+                }
+                ui.checkbox(&mut self.loop_playlist, "REPETIR");
+            });
+        }
+    }
+
+    fn ui_playlist_tab(&mut self, ui: &mut egui::Ui) {
+        if self.estado_usuario != EstadoUsuario::Identificado {
+            ui.label("IDENTIFÍCATE PARA VER TUS LISTAS.");
+            if ui.button("IR A CUENTA").clicked() {
+                self.panel_tab = PanelTab::Cuenta;
+            }
+        } else if !self.mongo_listo {
+            ui.label("MONGODB NO DISPONIBLE.");
+            ui.label("Comprueba la conexión y MONGODB_URI.");
+        } else {
+            self.ui_playlists(ui);
+        }
+    }
+
+    fn ui_compartida_tab(&mut self, ui: &mut egui::Ui) {
+        if self.estado_usuario != EstadoUsuario::Identificado {
+            ui.label("IDENTIFÍCATE PARA USAR LA ESCUCHA COMPARTIDA.");
+            if ui.button("IR A CUENTA").clicked() {
+                self.panel_tab = PanelTab::Cuenta;
+            }
+            return;
+        }
+
+        if !self.invitaciones_pendientes.is_empty() {
+            ui.label(egui::RichText::new("INVITACIONES").color(egui::Color32::from_rgb(220, 48, 54)));
+            for invitation in self.invitaciones_pendientes.clone() {
+                ui.horizontal(|ui| {
+                    let id = invitation.id.to_string();
+                    ui.label(format!("{}...", &id[..8]));
+                    if ui.add_enabled(self.rx_aceptar_invitacion.is_none(), egui::Button::new("ACEPTAR")).clicked() {
+                        self.aceptar_invitacion(invitation.id);
+                    }
+                    if ui.add_enabled(self.rx_rechazar_invitacion.is_none(), egui::Button::new("RECHAZAR")).clicked() {
+                        self.rechazar_invitacion(invitation.id);
+                    }
+                });
+            }
+            ui.separator();
+        }
+
+        if self.supabase_listo {
+            self.ui_sesiones_existentes(ui);
+            ui.separator();
+        } else {
+            ui.label("SUPABASE NO DISPONIBLE.");
+        }
+
+        if self.mongo_listo {
+            self.ui_escucha_compartida(ui);
+        } else {
+            ui.label("MONGODB NO DISPONIBLE.");
+        }
+    }
+
+    fn ui_cuenta_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("SERVICIOS").color(egui::Color32::from_rgb(220, 48, 54)));
+        let estado_tools = if self.binarios_listos {
+        "HERRAMIENTAS / LISTAS"
+        } else if self.rx_setup.is_some() {
+        "HERRAMIENTAS / INICIANDO"
+        } else {
+        "HERRAMIENTAS / NO DISPONIBLES"
+        };
+        let estado_mongo = if self.mongo_listo {
+        "MONGO / CONECTADO"
+        } else if self.rx_mongo.is_some() {
+        "MONGO / CONECTANDO"
+        } else {
+        "MONGO / DESCONECTADO"
+        };
+        let estado_supabase = if self.supabase_listo {
+        "SUPABASE / CONECTADO"
+        } else if self.rx_supabase.is_some() {
+        "SUPABASE / CONECTANDO"
+        } else {
+        "SUPABASE / DESCONECTADO"
+        };
+        ui.label(estado_tools);
+        ui.label(estado_mongo);
+        ui.label(estado_supabase);
+        ui.separator();
+
+        match self.estado_usuario {
+            EstadoUsuario::SinIdentificar if self.supabase_listo => {
+                ui.label(egui::RichText::new("IDENTIFICACIÓN").color(egui::Color32::from_rgb(220, 48, 54)));
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 104.0).max(80.0);
+                    ui.add_sized(egui::vec2(width, 22.0), egui::TextEdit::singleline(&mut self.username_input).hint_text("Nombre"));
+                    let ok = !self.username_input.trim().is_empty();
+                    if ui.add_enabled(ok, egui::Button::new("IDENTIFICARME")).clicked() {
+                        self.identificarme();
+                    }
+                });
+            }
+            EstadoUsuario::SinIdentificar => {
+                ui.label("SUPABASE NO DISPONIBLE; REVISA SUPABASE_URL Y SUPABASE_ANON_KEY.");
+            }
+            EstadoUsuario::Registrando => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("REGISTRANDO...");
+                });
+            }
+            EstadoUsuario::Identificado => {
+                let id = self.usuario_id.map(|id| id.to_string()).unwrap_or_default();
+                ui.label(egui::RichText::new(format!("USUARIO // {}", self.username_input)).color(egui::Color32::from_rgb(220, 48, 54)));
+                ui.label(egui::RichText::new(id).font(egui::FontId::proportional(11.0)));
+            }
+        }
+    }
+
+    fn accion_boton_skin(&mut self, index: usize) {
+        match index {
+            0 => self.anterior_cancion(),
+            1 => {
+                match self.estado {
+                    EstadoReproduccion::Pausado => {
+                        if let Some(rep) = &self.reproductor {
+                            rep.reanudar();
+                        }
+                        self.tiempo_inicio_play = Some(Instant::now());
+                        self.estado = EstadoReproduccion::Reproduciendo;
+                        if self.estado_ws == EstadoWs::Conectado {
+                            self.enviar_evento_ws(EventoControl::Play { posicion_segundos: self.posicion_actual() });
+                        }
+                    }
+                    EstadoReproduccion::Inactivo if !self.url_input.trim().is_empty() && self.binarios_listos => {
+                        self.iniciar_descarga(OrigenCarga::Local);
+                    }
+                    _ => {}
+                }
+            }
+            2 => {
+                if self.estado == EstadoReproduccion::Reproduciendo {
+                    if let Some(rep) = &self.reproductor {
+                        rep.pausar();
+                    }
+                    if let Some(t) = self.tiempo_inicio_play.take() {
+                        self.posicion_base += t.elapsed().as_secs_f64();
+                    }
+                    self.estado = EstadoReproduccion::Pausado;
+                    if self.estado_ws == EstadoWs::Conectado {
+                        self.enviar_evento_ws(EventoControl::Pause { posicion_segundos: self.posicion_actual() });
                     }
                 }
             }
-
-            if self.estado == EstadoReproduccion::Descargando {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Descargando audio..."); });
+            3 => {
+                if let Some(rep) = &self.reproductor {
+                    rep.detener();
+                }
+                self.estado = EstadoReproduccion::Inactivo;
+                self.posicion_base = 0.0;
+                self.tiempo_inicio_play = None;
+                self.duracion_actual = 0.0;
+                self.seek_pos = 0.0;
             }
-            if self.rx_cargar_media_playlist.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Cargando canción de la playlist..."); });
-            }
-            if let Some(err) = &self.mensaje_error {
-                ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
-            }
-        });
+            4 => self.siguiente_cancion(),
+            _ => {}
+        }
     }
-}
 
-impl RustTuneApp {
     fn posicion_actual(&self) -> f64 {
         self.posicion_base + self.tiempo_inicio_play.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
     }
@@ -469,7 +710,7 @@ impl RustTuneApp {
         crate::runtime().spawn(async move {
             let r = async {
                 let p = mongo.obtener_playlist(&playlist_id).await?
-                    .ok_or_else(|| "Playlist no existe".to_string())?;
+                    .ok_or_else(|| "La lista de reproducción no existe".to_string())?;
                 let mid = p.media_ids.get(indice)
                     .ok_or_else(|| format!("Índice {} fuera de rango (tamaño: {})", indice, p.media_ids.len()))?;
                 mongo.obtener_media_por_id(mid).await?
@@ -489,7 +730,7 @@ impl RustTuneApp {
                 self.rx_cargar_media_playlist = None;
             }
             Ok(Err(e)) => {
-                self.mensaje_error = Some(format!("Error cargando de playlist: {e}"));
+                self.mensaje_error = Some(format!("Error al cargar desde la lista: {e}"));
                 self.rx_cargar_media_playlist = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -538,54 +779,71 @@ impl RustTuneApp {
     // ===== UI Playlists =====
 
     fn ui_playlists(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("NUEVA LISTA").color(egui::Color32::from_rgb(220, 48, 54)));
+        ui.add_sized(
+            egui::vec2(ui.available_width(), 21.0),
+            egui::TextEdit::singleline(&mut self.nueva_playlist_nombre).hint_text("Nombre de la lista"),
+        );
         ui.horizontal(|ui| {
-            ui.label("Nombre:");
-            ui.text_edit_singleline(&mut self.nueva_playlist_nombre);
-            ui.label("Desc:");
-            ui.text_edit_singleline(&mut self.nueva_playlist_desc);
+            let desc_width = (ui.available_width() - 52.0).max(80.0);
+            ui.add_sized(
+                egui::vec2(desc_width, 21.0),
+                egui::TextEdit::singleline(&mut self.nueva_playlist_desc).hint_text("Descripción"),
+            );
             let ok = !self.nueva_playlist_nombre.trim().is_empty() && self.rx_crear_playlist.is_none();
-            if ui.add_enabled(ok, egui::Button::new("Crear")).clicked() { self.crear_playlist(); }
+            if ui.add_enabled(ok, egui::Button::new("CREAR")).clicked() {
+                self.crear_playlist();
+            }
             if self.rx_crear_playlist.is_some() { ui.spinner(); }
         });
+
         if self.playlists.is_empty() {
-            ui.label("No tienes playlists todavía.");
+            ui.label("NO HAY LISTAS");
         } else {
             let clon = self.playlists.clone();
             for p in &clon {
-                ui.horizontal(|ui| {
-                    ui.label(format!("🎵 {} ({} canciones)", p.nombre, p.media_ids.len()));
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let title = p.nombre.chars().take(14).collect::<String>();
+                        ui.label(egui::RichText::new(format!("{:02} // {}", p.media_ids.len(), title))
+                            .color(egui::Color32::from_rgb(201, 193, 193)));
+                    });
+                    ui.horizontal(|ui| {
                     let sel = self.playlist_seleccionada == p.id;
-                    if ui.selectable_label(sel, "Seleccionar").clicked() { self.playlist_seleccionada = p.id; }
-                    if ui.button("▶ Reproducir").clicked() {
+                    if ui.selectable_label(sel, "ELEGIR").clicked() { self.playlist_seleccionada = p.id; }
+                    if ui.button("REPROD.").clicked() {
                         if let Some(id) = p.id { self.reproducir_playlist(id); }
                     }
-                    if ui.button("🗑").clicked() {
+                    if ui.button("BORRAR").clicked() {
                         if let Some(id) = p.id { self.eliminar_playlist(id); }
                     }
+                    });
                 });
+                ui.separator();
             }
         }
 
-        ui.separator();
         match (self.playlist_seleccionada, self.ultimo_media_id) {
             (Some(pid), Some(mid)) => {
                 let nom = self.playlists.iter().find(|p| p.id == Some(pid)).map(|p| p.nombre.clone()).unwrap_or_default();
-                if ui.button(format!("➕ Añadir canción actual a '{nom}'")).clicked() {
+                if ui.button(format!("AÑADIR ACTUAL A {}", nom.chars().take(12).collect::<String>())).clicked() {
                     self.agregar_a_playlist(pid, mid);
                 }
             }
-            (None, _) => { ui.label("Selecciona una playlist."); }
-            (_, None) => { ui.label("Reproduce una canción primero."); }
+            (None, _) => { ui.label("SELECCIONA UNA LISTA PARA AÑADIR"); }
+            (_, None) => { ui.label("REPRODUCE UNA CANCIÓN PARA AÑADIRLA"); }
         }
 
+        ui.separator();
+        ui.label(egui::RichText::new("AÑADIR POR URL").color(egui::Color32::from_rgb(220, 48, 54)));
         ui.horizontal(|ui| {
-            ui.label("Añadir por URL:");
-            ui.text_edit_singleline(&mut self.nueva_url_playlist);
+            let url_width = (ui.available_width() - 54.0).max(80.0);
+            ui.add_sized(egui::vec2(url_width, 21.0), egui::TextEdit::singleline(&mut self.nueva_url_playlist).hint_text("https://..."));
             let ok = !self.nueva_url_playlist.trim().is_empty()
                 && self.playlist_seleccionada.is_some()
                 && self.rx_agregar_por_url.is_none()
                 && self.binarios_listos;
-            if ui.add_enabled(ok, egui::Button::new("Añadir")).clicked() {
+            if ui.add_enabled(ok, egui::Button::new("AÑADIR")).clicked() {
                 if let Some(pid) = self.playlist_seleccionada {
                     let url = self.nueva_url_playlist.trim().to_string();
                     self.agregar_a_playlist_por_url(pid, url);
@@ -599,22 +857,22 @@ impl RustTuneApp {
 
     fn ui_sesiones_existentes(&mut self, ui: &mut egui::Ui) {
         if self.mis_sesiones.is_empty() {
-            ui.label("No tienes sesiones activas.");
+            ui.label("NO HAY SESIONES ACTIVAS");
             return;
         }
         let clon = self.mis_sesiones.clone();
         for s in &clon {
             ui.horizontal(|ui| {
-                let rol = if Some(s.host_id) == self.usuario_id { "host" } else { "guest" };
+                let rol = if Some(s.host_id) == self.usuario_id { "ANFITRIÓN" } else { "INVITADO" };
                 let corta = s.id.to_string().chars().take(8).collect::<String>();
                 let activa = self.session_id_actual == Some(s.id);
                 let etiqueta = if activa {
-                    egui::RichText::new(format!("🟢 [{}] {}...", rol, corta)).color(egui::Color32::GREEN)
+                    egui::RichText::new(format!("● [{}] {}...", rol, corta)).color(egui::Color32::from_rgb(220, 48, 54))
                 } else {
-                    egui::RichText::new(format!("⚪ [{}] {}...", rol, corta))
+                    egui::RichText::new(format!("○ [{}] {}...", rol, corta))
                 };
                 ui.label(etiqueta);
-                if !activa && ui.button("Reconectar").clicked() {
+                if !activa && ui.button("UNIRSE").clicked() {
                     let es_host = Some(s.host_id) == self.usuario_id;
                     self.conectar_al_ws(s.id, es_host);
                 }
@@ -628,39 +886,41 @@ impl RustTuneApp {
         match self.session_id_actual {
             Some(id) => {
                 ui.horizontal(|ui| {
-                    ui.label("Sesión:");
-                    ui.monospace(id.to_string());
+                    ui.label(egui::RichText::new("SESIÓN").color(egui::Color32::from_rgb(220, 48, 54)));
+                    ui.label(egui::RichText::new(id.to_string()).font(egui::FontId::proportional(11.0)));
                 });
                 ui.horizontal(|ui| {
                     let txt = match self.estado_ws {
-                        EstadoWs::Conectado => egui::RichText::new("🔌 Conectado").color(egui::Color32::GREEN),
-                        EstadoWs::Conectando => egui::RichText::new("⏳ Conectando...").color(egui::Color32::YELLOW),
-                        EstadoWs::Desconectado => egui::RichText::new("⚪ Desconectado").color(egui::Color32::GRAY),
+                        EstadoWs::Conectado => egui::RichText::new("CONECTADO").color(egui::Color32::from_rgb(220, 48, 54)),
+                        EstadoWs::Conectando => egui::RichText::new("CONECTANDO...").color(egui::Color32::from_rgb(220, 48, 54)),
+                        EstadoWs::Desconectado => egui::RichText::new("DESCONECTADO").color(egui::Color32::GRAY),
                     };
                     ui.label(txt);
-                    if self.estado_ws != EstadoWs::Desconectado && ui.button("Desconectar").clicked() {
+                    if self.estado_ws != EstadoWs::Desconectado && ui.button("DESCONECTAR").clicked() {
                         self.desconectar_ws();
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Invitar guest:");
-                    ui.text_edit_singleline(&mut self.guest_username_input);
+                    ui.label("INVITAR");
+                    let width = (ui.available_width() - 54.0).max(80.0);
+                    ui.add_sized(egui::vec2(width, 21.0), egui::TextEdit::singleline(&mut self.guest_username_input).hint_text("Nombre de usuario"));
                     let ok = !self.guest_username_input.trim().is_empty() && self.rx_invitar_guest.is_none();
-                    if ui.add_enabled(ok, egui::Button::new("Invitar")).clicked() { self.invitar_guest(); }
+                    if ui.add_enabled(ok, egui::Button::new("ENVIAR")).clicked() { self.invitar_guest(); }
                 });
             }
             None => {
                 let hay = self.playlist_seleccionada.is_some();
                 ui.horizontal(|ui| {
-                    let txt = if hay { "🎬 Crear sesión" } else { "🎬 Crear (selecciona playlist)" };
+                    let txt = if hay { "CREAR SESIÓN" } else { "SELECCIONA UNA LISTA" };
                     if ui.add_enabled(hay, egui::Button::new(txt)).clicked() { self.crear_sesion(); }
                     if self.rx_crear_sesion.is_some() { ui.spinner(); }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Unirse (ID):");
-                    ui.text_edit_singleline(&mut self.session_id_input);
+                    ui.label("ID DE SESIÓN");
+                    let width = (ui.available_width() - 52.0).max(80.0);
+                    ui.add_sized(egui::vec2(width, 21.0), egui::TextEdit::singleline(&mut self.session_id_input).hint_text("UUID"));
                     let ok = Uuid::parse_str(self.session_id_input.trim()).is_ok();
-                    if ui.add_enabled(ok, egui::Button::new("Unirse")).clicked() {
+                    if ui.add_enabled(ok, egui::Button::new("UNIRSE")).clicked() {
                         if let Ok(id) = Uuid::parse_str(self.session_id_input.trim()) {
                             self.conectar_al_ws(id, false);
                         }
@@ -775,6 +1035,7 @@ impl RustTuneApp {
         if let Some(rx) = &self.rx_descarga {
             match rx.try_recv() {
                 Ok(Ok((audio, origen))) => {
+                    self.titulo_actual = Some(audio.titulo.clone());
                     if let Some(rep) = &self.reproductor {
                         match rep.reproducir(&audio.bytes) {
                             Ok(_) => {
@@ -965,7 +1226,7 @@ impl RustTuneApp {
         let Some(sb) = self.supabase.clone() else { return };
         let Some(host_id) = self.usuario_id else { return };
         let Some(pid) = self.playlist_seleccionada else {
-            self.mensaje_error = Some("Selecciona una playlist.".into());
+            self.mensaje_error = Some("Selecciona una lista de reproducción.".into());
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -1284,4 +1545,132 @@ impl RustTuneApp {
 fn format_tiempo(segundos: f64) -> String {
     let total = segundos.max(0.0) as u64;
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+pub(crate) fn configurar_fuente_times_new_roman(ctx: &egui::Context) -> Result<(), String> {
+    let windows_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let font_path = windows_dir.join("Fonts").join("times.ttf");
+    let font_bytes = std::fs::read(&font_path)
+        .map_err(|error| format!("No se pudo leer Times New Roman en {}: {error}", font_path.display()))?;
+
+    let font_name = "times_new_roman".to_string();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        font_name.clone(),
+        std::sync::Arc::new(egui::FontData::from_owned(font_bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let family_fonts = fonts.families.get_mut(&family)
+            .ok_or_else(|| format!("No está configurada la familia de fuentes {family:?}"))?;
+        family_fonts.retain(|name| name != &font_name);
+        family_fonts.insert(0, font_name.clone());
+    }
+
+    ctx.set_fonts(fonts);
+    Ok(())
+}
+
+fn configurar_visuales_gothamp(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = egui::Color32::BLACK;
+    visuals.panel_fill = egui::Color32::BLACK;
+    visuals.extreme_bg_color = egui::Color32::BLACK;
+    visuals.faint_bg_color = egui::Color32::from_rgb(47, 47, 49);
+    visuals.override_text_color = Some(egui::Color32::from_rgb(128, 0, 0));
+    visuals.selection.bg_fill = egui::Color32::from_rgb(84, 84, 86);
+    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(165, 165, 165));
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::BLACK;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(128, 0, 0));
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(47, 47, 49);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(149, 149, 149));
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(84, 84, 86);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(165, 165, 165));
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(84, 84, 86);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(165, 165, 165));
+    ctx.set_visuals(visuals);
+    ctx.style_mut_of(ctx.theme(), |style| {
+        style.override_font_id = Some(egui::FontId::proportional(11.0));
+        style.spacing.item_spacing = egui::vec2(4.0, 3.0);
+        style.spacing.button_padding = egui::vec2(4.0, 2.0);
+        style.spacing.interact_size.y = 18.0;
+    });
+}
+
+fn decodificar_bmp(bytes: &[u8], negro_transparente: bool) -> Result<egui::ColorImage, String> {
+    if bytes.len() < 54 || bytes.get(0..2) != Some(b"BM") {
+        return Err("Cabecera BMP no válida".to_string());
+    }
+
+    let leer_u16 = |offset| bytes.get(offset..offset + 2)
+        .map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
+        .ok_or_else(|| "Cabecera BMP incompleta".to_string());
+    let leer_u32 = |offset| bytes.get(offset..offset + 4)
+        .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        .ok_or_else(|| "Cabecera BMP incompleta".to_string());
+    let leer_i32 = |offset| bytes.get(offset..offset + 4)
+        .map(|slice| i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        .ok_or_else(|| "Cabecera BMP incompleta".to_string());
+
+    let pixel_offset = leer_u32(10)? as usize;
+    let width = leer_i32(18)?;
+    let signed_height = leer_i32(22)?;
+    let bits_per_pixel = leer_u16(28)?;
+    let compression = leer_u32(30)?;
+    if width <= 0 || signed_height == 0 || bits_per_pixel != 24 || compression != 0 {
+        return Err("Formato BMP no compatible (se requiere BMP RGB de 24 bits)".to_string());
+    }
+
+    let width = width as usize;
+    let height = signed_height.unsigned_abs() as usize;
+    let row_stride = width.checked_mul(3).and_then(|row| row.checked_add(3))
+        .map(|row| row & !3)
+        .ok_or_else(|| "Dimensiones BMP demasiado grandes".to_string())?;
+    row_stride.checked_mul(height)
+        .and_then(|size| pixel_offset.checked_add(size))
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| "Datos de píxeles BMP incompletos".to_string())?;
+    let rgba_capacity = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "Dimensiones BMP demasiado grandes".to_string())?;
+    let mut rgba = Vec::with_capacity(rgba_capacity);
+
+    for y in 0..height {
+        let source_y = if signed_height > 0 { height - 1 - y } else { y };
+        let row_start = pixel_offset + source_y * row_stride;
+        for x in 0..width {
+            let pixel = row_start + x * 3;
+            let blue = bytes[pixel];
+            let green = bytes[pixel + 1];
+            let red = bytes[pixel + 2];
+            let alpha = if negro_transparente && red == 0 && green == 0 && blue == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[red, green, blue, alpha]);
+        }
+    }
+
+    Ok(egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba))
+}
+
+#[cfg(test)]
+mod skin_tests {
+    use super::{configurar_fuente_times_new_roman, decodificar_bmp};
+
+    #[test]
+    fn gothamp_player_and_button_bitmaps_decode() {
+        let main = decodificar_bmp(include_bytes!("../assets/gothamp/main.bmp"), false).unwrap();
+        let buttons = decodificar_bmp(include_bytes!("../assets/gothamp/cbuttons.bmp"), true).unwrap();
+        let playlist = decodificar_bmp(include_bytes!("../assets/gothamp/pledit.bmp"), false).unwrap();
+
+        assert_eq!(main.size, [275, 116]);
+        assert_eq!(buttons.size, [133, 36]);
+        assert_eq!(playlist.size, [280, 257]);
+        assert!(buttons.pixels.iter().any(|color| color.a() == 0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn times_new_roman_loads_from_windows_fonts() {
+        let ctx = eframe::egui::Context::default();
+        configurar_fuente_times_new_roman(&ctx).unwrap();
+    }
 }

@@ -25,12 +25,15 @@ fn main() -> eframe::Result<()> {
     dotenv::dotenv().ok();
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([280.0, 540.0])
+            .with_resizable(false)
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(
         "RustTune",
         options,
-        Box::new(|_cc| Ok(Box::<RustTuneApp>::default())),
+        Box::new(|cc| Ok(Box::new(RustTuneApp::new(&cc.egui_ctx)))),
     )
 }
