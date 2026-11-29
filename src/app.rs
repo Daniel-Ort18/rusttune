@@ -27,6 +27,9 @@ enum EstadoWs { Desconectado, Conectando, Conectado }
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum PanelTab { Reproduccion, Playlists, Compartida, Cuenta }
 
+const SKIN_WIDTH: f32 = 280.0;
+const SKIN_HEIGHT: f32 = 540.0;
+
 pub struct RustTuneApp {
     url_input: String,
     titulo_actual: Option<String>,
@@ -227,6 +230,16 @@ impl eframe::App for RustTuneApp {
         let ctx = ui.ctx().clone();
         self.cargar_skin(&ctx);
         configurar_visuales_gothamp(&ctx);
+        actualizar_zoom_responsivo(&ctx);
+
+        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        let toggle_fullscreen = ctx.input(|input| input.key_pressed(egui::Key::F11));
+        let exit_fullscreen = fullscreen
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if toggle_fullscreen || exit_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
 
         self.poll_setup();
         self.poll_mongo();
@@ -253,9 +266,24 @@ impl eframe::App for RustTuneApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                ui.set_width(280.0);
-                self.ui_skin_player(ui);
-                self.ui_playlist_workspace(ui);
+                let available = ui.available_rect_before_wrap();
+                let size = egui::vec2(
+                    SKIN_WIDTH.min(available.width()),
+                    SKIN_HEIGHT.min(available.height()),
+                );
+                let origin = available.min + (available.size() - size) * 0.5;
+                let skin_rect = egui::Rect::from_min_size(origin, size);
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("gothamp-responsive-layout")
+                        .max_rect(skin_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_width(SKIN_WIDTH);
+                        self.ui_skin_player(ui);
+                        self.ui_playlist_workspace(ui);
+                    },
+                );
             });
     }
 }
@@ -337,10 +365,35 @@ impl RustTuneApp {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let drag_rect = egui::Rect::from_min_size(rect.min + egui::vec2(20.0, 0.0), egui::vec2(230.0, 15.0));
+        let drag_rect = egui::Rect::from_min_size(rect.min + egui::vec2(20.0, 0.0), egui::vec2(228.0, 15.0));
         let drag = ui.interact(drag_rect, ui.scope_id().with("gothamp-drag"), egui::Sense::drag());
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let fullscreen = ui.ctx().input(|input| input.viewport().fullscreen.unwrap_or(false));
+        let fullscreen_rect = egui::Rect::from_min_size(
+            rect.min + egui::vec2(249.0, 0.0),
+            egui::vec2(13.0, 13.0),
+        );
+        let fullscreen_response = ui.interact(
+            fullscreen_rect,
+            ui.scope_id().with("gothamp-fullscreen"),
+            egui::Sense::click(),
+        );
+        let icon = fullscreen_rect.shrink(3.0);
+        let icon_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 54));
+        ui.painter().line_segment([icon.left_top(), icon.right_top()], icon_stroke);
+        ui.painter().line_segment([icon.right_top(), icon.right_bottom()], icon_stroke);
+        ui.painter().line_segment([icon.right_bottom(), icon.left_bottom()], icon_stroke);
+        ui.painter().line_segment([icon.left_bottom(), icon.left_top()], icon_stroke);
+        let fullscreen_response = fullscreen_response.on_hover_text(if fullscreen {
+            "Salir de pantalla completa (F11)"
+        } else {
+            "Pantalla completa (F11)"
+        });
+        if fullscreen_response.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
 
         for (index, x) in [216.0, 241.0].into_iter().enumerate() {
@@ -404,8 +457,9 @@ impl RustTuneApp {
                 });
                 ui.separator();
 
+                let scroll_max_height = (ui.available_height() - 42.0).max(120.0);
                 egui::ScrollArea::vertical()
-                    .max_height(330.0)
+                    .max_height(scroll_max_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.panel_tab {
                         PanelTab::Reproduccion => self.ui_reproduccion(ui),
@@ -625,9 +679,9 @@ impl RustTuneApp {
                 });
             }
             EstadoUsuario::Identificado => {
-                let id = self.usuario_id.map(|id| id.to_string()).unwrap_or_default();
+                let id = self.usuario_id.map(id_corto).unwrap_or_default();
                 ui.label(egui::RichText::new(format!("USUARIO // {}", self.username_input)).color(egui::Color32::from_rgb(220, 48, 54)));
-                ui.label(egui::RichText::new(id).font(egui::FontId::proportional(11.0)));
+                ui.label(egui::RichText::new(format!("ID // {id}")).font(egui::FontId::proportional(11.0)));
             }
         }
     }
@@ -1547,6 +1601,25 @@ fn format_tiempo(segundos: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+fn id_corto(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn escala_responsiva(size: egui::Vec2) -> f32 {
+    (size.x / SKIN_WIDTH)
+        .min(size.y / SKIN_HEIGHT)
+        .clamp(0.75, 2.0)
+}
+
+fn actualizar_zoom_responsivo(ctx: &egui::Context) {
+    let zoom_actual = ctx.zoom_factor();
+    let size_sin_zoom = ctx.content_rect().size() * zoom_actual;
+    let zoom_objetivo = escala_responsiva(size_sin_zoom);
+    if (zoom_objetivo - zoom_actual).abs() > 0.01 {
+        ctx.set_zoom_factor(zoom_objetivo);
+    }
+}
+
 pub(crate) fn configurar_fuente_times_new_roman(ctx: &egui::Context) -> Result<(), String> {
     let windows_dir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
@@ -1653,7 +1726,7 @@ fn decodificar_bmp(bytes: &[u8], negro_transparente: bool) -> Result<egui::Color
 
 #[cfg(test)]
 mod skin_tests {
-    use super::{configurar_fuente_times_new_roman, decodificar_bmp};
+    use super::{configurar_fuente_times_new_roman, decodificar_bmp, escala_responsiva, id_corto};
 
     #[test]
     fn gothamp_player_and_button_bitmaps_decode() {
@@ -1665,6 +1738,19 @@ mod skin_tests {
         assert_eq!(buttons.size, [133, 36]);
         assert_eq!(playlist.size, [280, 257]);
         assert!(buttons.pixels.iter().any(|color| color.a() == 0));
+    }
+
+    #[test]
+    fn account_id_is_shortened_to_eight_characters() {
+        let id = uuid::Uuid::parse_str("12345678-9abc-def0-1234-56789abcdef0").unwrap();
+        assert_eq!(id_corto(id), "12345678");
+    }
+
+    #[test]
+    fn responsive_zoom_fits_the_skin_and_caps_extremes() {
+        assert_eq!(escala_responsiva(eframe::egui::vec2(280.0, 540.0)), 1.0);
+        assert_eq!(escala_responsiva(eframe::egui::vec2(1920.0, 1080.0)), 2.0);
+        assert_eq!(escala_responsiva(eframe::egui::vec2(210.0, 405.0)), 0.75);
     }
 
     #[cfg(target_os = "windows")]
