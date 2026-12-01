@@ -136,7 +136,7 @@ impl Reproductor {
         self.player.set_volume(volumen.clamp(0.0, 1.0));
     }
     /// Intenta buscar una posición en segundos en la fuente actual.
-    /// Devuelve `Ok(())` aunque el códec no soporte seek (falla silenciosamente).
+    /// Devuelve un error si el formato no admite búsqueda o esta falla.
     pub fn buscar(&self, segundos: f64) -> Result<(), String> {
         use std::time::Duration;
         self.player
@@ -147,7 +147,14 @@ impl Reproductor {
     pub fn reproducir(&self, bytes: &[u8]) -> Result<(), String> {
         let datos: Arc<[u8]> = Arc::from(bytes);
         let cursor = Cursor::new(datos);
-        let source = Decoder::new(cursor).map_err(|e| format!("Error al decodificar audio: {e}"))?;
+        let source = Decoder::builder()
+            .with_data(cursor)
+            .with_hint("mp3")
+            .with_byte_len(bytes.len() as u64)
+            .with_seekable(true)
+            .with_coarse_seek(true)
+            .build()
+            .map_err(|e| format!("Error al decodificar audio: {e}"))?;
         self.player.stop();
         self.player.append(source);
         self.player.play();

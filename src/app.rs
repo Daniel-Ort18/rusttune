@@ -69,7 +69,7 @@ impl ModoRepeticion {
     fn etiqueta(self) -> &'static str {
         match self {
             Self::Ninguno => "REP",
-            Self::TodaLaLista => "REP ALL",
+            Self::TodaLaLista => "REP TODO",
             Self::UnaSola => "REP 1",
         }
     }
@@ -77,6 +77,12 @@ impl ModoRepeticion {
 
 const SKIN_WIDTH: f32 = 280.0;
 const SKIN_HEIGHT: f32 = 540.0;
+const QUEUE_ROW_HEIGHT: f32 = 20.0;
+const FRAME_LEFT_WIDTH: f32 = 11.0;
+const FRAME_RIGHT_WIDTH: f32 = 15.0;
+const FRAME_VERTICAL_WIDTH: f32 = 1.0;
+const FRAME_WIDTH: f32 = FRAME_LEFT_WIDTH + FRAME_RIGHT_WIDTH;
+const FRAME_HEIGHT: f32 = FRAME_VERTICAL_WIDTH * 2.0;
 
 pub struct RustTuneApp {
     url_input: String,
@@ -154,7 +160,8 @@ pub struct RustTuneApp {
 
     // --- Listado de canciones y eliminación individual ---
     medias_playlist_actual: Vec<(ObjectId, String)>,
-    rx_medias_playlist: Option<Receiver<Result<Vec<(ObjectId, String)>, String>>>,
+    medias_playlist_id: Option<ObjectId>,
+    rx_medias_playlist: Option<Receiver<(ObjectId, Result<Vec<(ObjectId, String)>, String>)>>,
     rx_quitar_de_playlist: Option<Receiver<Result<(), String>>>,
 
     // Sesiones e invitaciones
@@ -261,6 +268,7 @@ impl Default for RustTuneApp {
             nueva_url_playlist: String::new(),
             rx_agregar_por_url: None,
             medias_playlist_actual: Vec::new(),
+            medias_playlist_id: None,
             rx_medias_playlist: None,
             rx_quitar_de_playlist: None,
             mis_sesiones: Vec::new(),
@@ -336,11 +344,17 @@ impl eframe::App for RustTuneApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let available = ui.available_rect_before_wrap();
-                let size = egui::vec2(
-                    SKIN_WIDTH.min(available.width()),
-                    SKIN_HEIGHT.min(available.height()),
+                let inner_rect = egui::Rect::from_min_max(
+                    available.min
+                        + egui::vec2(FRAME_LEFT_WIDTH, FRAME_VERTICAL_WIDTH),
+                    available.max
+                        - egui::vec2(FRAME_RIGHT_WIDTH, FRAME_VERTICAL_WIDTH),
                 );
-                let origin = available.min + (available.size() - size) * 0.5;
+                let size = egui::vec2(
+                    SKIN_WIDTH.min(inner_rect.width()),
+                    SKIN_HEIGHT.min(inner_rect.height()),
+                );
+                let origin = inner_rect.min + (inner_rect.size() - size) * 0.5;
                 let skin_rect = egui::Rect::from_min_size(origin, size);
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -354,6 +368,80 @@ impl eframe::App for RustTuneApp {
                     },
                 );
             });
+
+        let window_border = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.scope_id().with("gothamp-window-border"),
+        ));
+        let border_rect = ctx.content_rect().shrink(0.5);
+        if let Some(texture) = &self.skin_playlist {
+            let texture_id = texture.id();
+            let uv = |x: f32, y: f32| egui::pos2(x / 280.0, y / 257.0);
+            let top_border = egui::Rect::from_min_max(uv(0.0, 1.0), uv(280.0, 2.0));
+            let bottom_border = egui::Rect::from_min_max(uv(0.0, 19.0), uv(280.0, 20.0));
+            window_border.image(
+                texture_id,
+                egui::Rect::from_min_max(
+                    border_rect.min,
+                    egui::pos2(border_rect.max.x, border_rect.min.y + 1.0),
+                ),
+                top_border,
+                egui::Color32::WHITE,
+            );
+            window_border.image(
+                texture_id,
+                egui::Rect::from_min_max(
+                    egui::pos2(border_rect.min.x, border_rect.max.y - 1.0),
+                    border_rect.max,
+                ),
+                bottom_border,
+                egui::Color32::WHITE,
+            );
+
+            let left_rail = egui::Rect::from_min_max(uv(0.0, 42.0), uv(11.0, 50.0));
+            let right_rail = egui::Rect::from_min_max(uv(36.0, 42.0), uv(51.0, 50.0));
+            let left_handle = egui::Rect::from_min_max(uv(0.0, 50.0), uv(11.0, 65.0));
+            let right_handle = egui::Rect::from_min_max(uv(36.0, 50.0), uv(51.0, 65.0));
+            let left_width = FRAME_LEFT_WIDTH;
+            let right_width = FRAME_RIGHT_WIDTH;
+            let rail_top = border_rect.min.y + 1.0;
+            let rail_bottom = border_rect.max.y - 1.0;
+            let mut y = rail_top;
+            while y < rail_bottom {
+                let height = 8.0_f32.min(rail_bottom - y);
+                let left_rect = egui::Rect::from_min_size(
+                    egui::pos2(border_rect.min.x, y),
+                    egui::vec2(left_width, height),
+                );
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(border_rect.max.x - right_width, y),
+                    egui::vec2(right_width, height),
+                );
+                window_border.image(texture_id, left_rect, left_rail, egui::Color32::WHITE);
+                window_border.image(texture_id, right_rect, right_rail, egui::Color32::WHITE);
+                y += height;
+            }
+
+            let middle = border_rect.center().y;
+            window_border.image(
+                texture_id,
+                egui::Rect::from_min_size(
+                    egui::pos2(border_rect.min.x, middle - 7.5),
+                    egui::vec2(left_width, 15.0),
+                ),
+                left_handle,
+                egui::Color32::WHITE,
+            );
+            window_border.image(
+                texture_id,
+                egui::Rect::from_min_size(
+                    egui::pos2(border_rect.max.x - right_width, middle - 7.5),
+                    egui::vec2(right_width, 15.0),
+                ),
+                right_handle,
+                egui::Color32::WHITE,
+            );
+        }
     }
 }
 
@@ -400,21 +488,21 @@ impl RustTuneApp {
             .filter(|part| !part.is_empty())
             .unwrap_or("RUSTTUNE // GOTHAMP");
         painter.text(
-            rect.min + egui::vec2(114.0, 31.0),
+            rect.min + egui::vec2(114.0, 30.0),
             egui::Align2::LEFT_CENTER,
             title.chars().take(50).collect::<String>(),
             egui::FontId::proportional(8.0),
             egui::Color32::from_rgb(220, 48, 54),
         );
         painter.text(
-            rect.min + egui::vec2(15.0, 51.0),
+            rect.min + egui::vec2(59.0, 40.0),
             egui::Align2::LEFT_CENTER,
             format!(
-                "{} / {}",
+                "{}\n{}",
                 format_tiempo(self.posicion_actual()),
-                format_tiempo(self.duracion_actual)
+                format_tiempo_points(self.duracion_actual)
             ),
-            egui::FontId::proportional(8.0),
+            egui::FontId::proportional(12.0),
             egui::Color32::from_rgb(225, 225, 225),
         );
 
@@ -527,77 +615,96 @@ impl RustTuneApp {
     }
 
     fn ui_playlist_workspace(&mut self, ui: &mut egui::Ui) {
-        let (header_rect, _) =
-            ui.allocate_exact_size(egui::vec2(280.0, 20.0), egui::Sense::hover());
-        if let Some(texture) = &self.skin_playlist {
-            ui.painter().image(
-                texture.id(),
-                header_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 20.0 / 257.0)),
-                egui::Color32::WHITE,
-            );
-            let title_patch = egui::Rect::from_min_size(
-                header_rect.min + egui::vec2(58.0, 0.0),
-                egui::vec2(38.0, 20.0),
-            );
-            ui.painter().image(
-                texture.id(),
-                title_patch,
-                egui::Rect::from_min_max(
-                    egui::pos2(5.0 / 280.0, 0.0),
-                    egui::pos2(35.0 / 280.0, 20.0 / 257.0),
-                ),
-                egui::Color32::WHITE,
-            );
-            ui.painter().text(
-                title_patch.center(),
-                egui::Align2::CENTER_CENTER,
-                "LISTAS",
-                egui::FontId::proportional(8.0),
-                egui::Color32::WHITE,
-            );
-        }
-
-        egui::Frame::NONE
+        egui::Frame::new()
             .fill(egui::Color32::BLACK)
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(116, 22, 29)))
-            .inner_margin(egui::Margin::same(4))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(92, 92, 92)))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::same(2))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (PanelTab::Reproduccion, "REPRODUCCION"),
-                        (PanelTab::Playlists, "LISTAS"),
-                        (PanelTab::Compartida, "COMPARTIR"),
-                        (PanelTab::Cuenta, "CUENTA"),
-                    ] {
-                        let selected = self.panel_tab == tab;
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.panel_tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
-
-                let scroll_max_height = (ui.available_height() - 42.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_max_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.panel_tab {
-                        PanelTab::Reproduccion => self.ui_reproduccion(ui),
-                        PanelTab::Playlists => self.ui_playlist_tab(ui),
-                        PanelTab::Compartida => self.ui_compartida_tab(ui),
-                        PanelTab::Cuenta => self.ui_cuenta_tab(ui),
-                    });
-
-                ui.separator();
-                if let Some(error) = &self.mensaje_error {
-                    ui.colored_label(egui::Color32::from_rgb(226, 49, 56), error);
-                } else {
-                    ui.label(
-                        egui::RichText::new("RUSTTUNE")
-                            .color(egui::Color32::from_rgb(149, 149, 149)),
+                let (header_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 20.0),
+                    egui::Sense::hover(),
+                );
+                if let Some(texture) = &self.skin_playlist {
+                    ui.painter().image(
+                        texture.id(),
+                        header_rect,
+                        egui::Rect::from_min_max(
+                            egui::pos2(0.0, 0.0),
+                            egui::pos2(header_rect.width() / 280.0, 20.0 / 257.0),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                    let title_patch = egui::Rect::from_min_size(
+                        header_rect.min + egui::vec2(58.0, 0.0),
+                        egui::vec2(38.0, 20.0),
+                    );
+                    ui.painter().image(
+                        texture.id(),
+                        title_patch,
+                        egui::Rect::from_min_max(
+                            egui::pos2(5.0 / 280.0, 0.0),
+                            egui::pos2(35.0 / 280.0, 20.0 / 257.0),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                    let title = match self.panel_tab {
+                        PanelTab::Reproduccion => "REPRODUCCION",
+                        PanelTab::Playlists => "LISTAS",
+                        PanelTab::Compartida => "ESCUCHA COMPARTIDA",
+                        PanelTab::Cuenta => "CUENTA",
+                    };
+                    ui.painter().text(
+                        title_patch.center(),
+                        egui::Align2::CENTER_CENTER,
+                        title,
+                        egui::FontId::proportional(8.0),
+                        egui::Color32::WHITE,
                     );
                 }
+
+                egui::Frame::new()
+                    .fill(egui::Color32::BLACK)
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(116, 22, 29)))
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (tab, label) in [
+                                (PanelTab::Reproduccion, "REPRODUCCION"),
+                                (PanelTab::Playlists, "LISTAS"),
+                                (PanelTab::Compartida, "COMPARTIR"),
+                                (PanelTab::Cuenta, "CUENTA"),
+                            ] {
+                                let selected = self.panel_tab == tab;
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.panel_tab = tab;
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        let scroll_max_height = (ui.available_height() - 42.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(scroll_max_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.panel_tab {
+                                PanelTab::Reproduccion => self.ui_reproduccion(ui),
+                                PanelTab::Playlists => self.ui_playlist_tab(ui),
+                                PanelTab::Compartida => self.ui_compartida_tab(ui),
+                                PanelTab::Cuenta => self.ui_cuenta_tab(ui),
+                            });
+
+                        ui.separator();
+                        if let Some(error) = &self.mensaje_error {
+                            ui.colored_label(egui::Color32::from_rgb(226, 49, 56), error);
+                        } else {
+                            ui.label(
+                                egui::RichText::new("RUSTTUNE")
+                                    .color(egui::Color32::from_rgb(149, 149, 149)),
+                            );
+                        }
+                    });
             });
     }
 
@@ -656,23 +763,17 @@ impl RustTuneApp {
                 self.seek_pos = self.posicion_actual().min(self.duracion_actual);
             }
             ui.horizontal(|ui| {
-                ui.label(format_tiempo(self.posicion_actual()));
+                ui.label(format_tiempo_points(self.posicion_actual()));
                 let slider_width = (ui.available_width() - 42.0).max(80.0);
                 let response = ui.add_sized(
                     egui::vec2(slider_width, 18.0),
                     egui::Slider::new(&mut self.seek_pos, 0.0..=self.duracion_actual)
                         .show_value(false),
                 );
-                ui.label(format_tiempo(self.duracion_actual));
+                ui.label(format_tiempo_points(self.duracion_actual));
                 self.arrastrando_seek = response.dragged();
                 if response.drag_stopped() {
-                    if let Some(rep) = &self.reproductor {
-                        let _ = rep.buscar(self.seek_pos);
-                        self.posicion_base = self.seek_pos;
-                        if self.tiempo_inicio_play.is_some() {
-                            self.tiempo_inicio_play = Some(Instant::now());
-                        }
-                    }
+                    self.buscar_posicion(self.seek_pos);
                     if self.estado_ws == EstadoWs::Conectado {
                         self.enviar_evento_ws(EventoControl::Seek {
                             posicion_segundos: self.seek_pos,
@@ -682,44 +783,56 @@ impl RustTuneApp {
             });
         }
 
-        // ---- Volumen + Shuffle + Repetición ----
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("VOL").color(egui::Color32::from_rgb(220, 48, 54)));
-            let mut vol_pct = self.volumen * 100.0;
-            let slider_w = (ui.available_width() - 110.0).max(60.0);
-            let resp = ui.add_sized(
-                egui::vec2(slider_w, 18.0),
-                egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false),
-            );
-            if resp.changed() {
-                self.volumen = (vol_pct / 100.0).clamp(0.0, 1.0);
-                if let Some(rep) = &self.reproductor {
-                    rep.set_volume(self.volumen);
-                }
-            }
-            ui.label(format!("{:>3.0}%", self.volumen * 100.0));
-        });
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(8, 8, 8))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(92, 22, 28)))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("VOL").color(egui::Color32::from_rgb(220, 48, 54)));
+                    let mut vol_pct = self.volumen * 100.0;
+                    let slider_w = (ui.available_width() - 38.0).max(45.0);
+                    let resp = ui.add_sized(
+                        egui::vec2(slider_w, 18.0),
+                        egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false),
+                    );
+                    if resp.changed() {
+                        self.volumen = (vol_pct / 100.0).clamp(0.0, 1.0);
+                        if let Some(rep) = &self.reproductor {
+                            rep.set_volume(self.volumen);
+                        }
+                    }
+                    ui.label(format!("{:>3.0}%", self.volumen * 100.0));
+                });
 
-        ui.horizontal(|ui| {
-            let shuf_label = egui::RichText::new("SHUF").color(if self.shuffle {
-                egui::Color32::from_rgb(220, 48, 54)
-            } else {
-                egui::Color32::from_rgb(149, 149, 149)
+                ui.horizontal(|ui| {
+                    let color_activo = egui::Color32::from_rgb(220, 48, 54);
+                    let color_inactivo = egui::Color32::from_rgb(149, 149, 149);
+                    let aleatorio = egui::RichText::new("ALEATORIO").color(if self.shuffle {
+                        color_activo
+                    } else {
+                        color_inactivo
+                    });
+                    if ui.selectable_label(self.shuffle, aleatorio).clicked() {
+                        self.shuffle = !self.shuffle;
+                    }
+                    let repetir = egui::RichText::new(self.modo_repeticion.etiqueta()).color(
+                        if self.modo_repeticion != ModoRepeticion::Ninguno {
+                            color_activo
+                        } else {
+                            color_inactivo
+                        },
+                    );
+                    if ui
+                        .selectable_label(false, repetir)
+                        .on_hover_text("Cambiar modo de repetición")
+                        .clicked()
+                    {
+                        self.modo_repeticion = self.modo_repeticion.siguiente_estado();
+                    }
+                });
             });
-            if ui.selectable_label(self.shuffle, shuf_label).clicked() {
-                self.shuffle = !self.shuffle;
-            }
-            let rep_label = egui::RichText::new(self.modo_repeticion.etiqueta()).color(
-                if self.modo_repeticion != ModoRepeticion::Ninguno {
-                    egui::Color32::from_rgb(220, 48, 54)
-                } else {
-                    egui::Color32::from_rgb(149, 149, 149)
-                },
-            );
-            if ui.selectable_label(false, rep_label).clicked() {
-                self.modo_repeticion = self.modo_repeticion.siguiente_estado();
-            }
-        });
 
         if let Some(playlist_id) = self.playlist_reproduciendo {
             let nombre = self
@@ -733,6 +846,55 @@ impl RustTuneApp {
                 egui::RichText::new(format!("COLA // {nombre}"))
                     .color(egui::Color32::from_rgb(220, 48, 54)),
             );
+            if self.medias_playlist_id != Some(playlist_id) || self.rx_medias_playlist.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("CARGANDO CANCIONES...");
+                });
+            } else if self.medias_playlist_actual.is_empty() {
+                ui.label("LA LISTA NO TIENE CANCIONES.");
+            } else {
+                let canciones = self.medias_playlist_actual.clone();
+                egui::Frame::new()
+                    .fill(egui::Color32::BLACK)
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 72, 72)))
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("gothamp-queue", playlist_id))
+                            .max_height(5.0 * QUEUE_ROW_HEIGHT)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, QUEUE_ROW_HEIGHT, canciones.len(), |ui, row_range| {
+                                for indice in row_range {
+                                    let (_, titulo) = &canciones[indice];
+                                    let actual = indice == self.indice_reproduciendo
+                                        && self.playlist_reproduciendo == Some(playlist_id);
+                                    let color = if actual {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgb(220, 48, 54)
+                                    };
+                                    let marca = if actual { " " } else { " " };
+                                    let texto = egui::RichText::new(format!(
+                                        "{:02}  {} {}",
+                                        indice + 1,
+                                        marca,
+                                        titulo
+                                    ))
+                                    .color(color);
+                                    let response = ui.add_sized(
+                                        egui::vec2(ui.available_width(), 18.0),
+                                        egui::Button::new(texto).frame(false),
+                                    );
+                                    if response.clicked() {
+                                        self.indice_reproduciendo = indice;
+                                        self.cargar_cancion_de_playlist(playlist_id, indice);
+                                    }
+                                }
+                            });
+                    });
+            }
             ui.horizontal(|ui| {
                 if ui.button("SALIR").clicked() {
                     self.salir_de_playlist();
@@ -942,6 +1104,24 @@ impl RustTuneApp {
                 .unwrap_or(0.0)
     }
 
+    fn buscar_posicion(&mut self, posicion: f64) {
+        let Some(reproductor) = &self.reproductor else {
+            return;
+        };
+        match reproductor.buscar(posicion) {
+            Ok(()) => {
+                self.posicion_base = posicion;
+                self.seek_pos = posicion;
+                if self.tiempo_inicio_play.is_some() {
+                    self.tiempo_inicio_play = Some(Instant::now());
+                }
+            }
+            Err(error) => {
+                self.mensaje_error = Some(format!("No se pudo cambiar la posición: {error}"));
+            }
+        }
+    }
+
     fn sync_periodico_host(&mut self) {
         if !self.es_host || self.estado_ws != EstadoWs::Conectado {
             return;
@@ -1020,7 +1200,9 @@ impl RustTuneApp {
 
     fn reproducir_playlist(&mut self, playlist_id: ObjectId) {
         self.playlist_reproduciendo = Some(playlist_id);
+        self.playlist_seleccionada = Some(playlist_id);
         self.indice_reproduciendo = 0;
+        self.cargar_medias_de_playlist(playlist_id);
         self.cargar_cancion_de_playlist(playlist_id, 0);
     }
 
@@ -1234,18 +1416,31 @@ impl RustTuneApp {
             } else {
                 let items = self.medias_playlist_actual.clone();
                 for (mid, titulo) in &items {
-                    ui.horizontal(|ui| {
-                        let t: String = titulo.chars().take(20).collect();
-                        ui.label(egui::RichText::new(t).color(egui::Color32::from_rgb(201, 193, 193)));
-                        let puede_quitar = self.rx_quitar_de_playlist.is_none();
-                        if ui
-                            .add_enabled(puede_quitar, egui::Button::new("✖"))
-                            .on_hover_text("Eliminar de la lista")
-                            .clicked()
-                        {
-                            self.quitar_de_playlist(pid, *mid);
-                        }
-                    });
+                    egui::Frame::new()
+                        .fill(egui::Color32::BLACK)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(48, 24, 27),
+                        ))
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .inner_margin(egui::Margin::symmetric(3, 1))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let t: String = titulo.chars().take(24).collect();
+                                ui.label(
+                                    egui::RichText::new(t)
+                                        .color(egui::Color32::from_rgb(220, 48, 54)),
+                                );
+                                let puede_quitar = self.rx_quitar_de_playlist.is_none();
+                                if ui
+                                    .add_enabled(puede_quitar, egui::Button::new("X"))
+                                    .on_hover_text("Eliminar de la lista")
+                                    .clicked()
+                                {
+                                    self.quitar_de_playlist(pid, *mid);
+                                }
+                            });
+                        });
                 }
             }
         }
@@ -1522,10 +1717,8 @@ impl RustTuneApp {
 
                     if matches!(origen, OrigenCarga::Remoto) {
                         if let Some((pos, play)) = self.pending_seek.take() {
+                            self.buscar_posicion(pos);
                             if let Some(rep) = &self.reproductor {
-                                let _ = rep.buscar(pos);
-                                self.posicion_base = pos;
-                                self.seek_pos = pos;
                                 if play {
                                     rep.reanudar();
                                     self.tiempo_inicio_play = Some(Instant::now());
@@ -1638,14 +1831,7 @@ impl RustTuneApp {
                     }
                 }
                 EventoControl::Seek { posicion_segundos } => {
-                    if let Some(rep) = &self.reproductor {
-                        let _ = rep.buscar(posicion_segundos);
-                        self.posicion_base = posicion_segundos;
-                        self.seek_pos = posicion_segundos;
-                        if self.tiempo_inicio_play.is_some() {
-                            self.tiempo_inicio_play = Some(Instant::now());
-                        }
-                    }
+                    self.buscar_posicion(posicion_segundos);
                 }
                 EventoControl::TrackChange { url } => {
                     println!("🎵 Cambio de pista remoto: {url}");
@@ -1671,14 +1857,7 @@ impl RustTuneApp {
                     } else {
                         let drift = (self.posicion_actual() - position_seconds).abs();
                         if drift > 1.0 {
-                            if let Some(rep) = &self.reproductor {
-                                let _ = rep.buscar(position_seconds);
-                                self.posicion_base = position_seconds;
-                                self.seek_pos = position_seconds;
-                                if self.tiempo_inicio_play.is_some() {
-                                    self.tiempo_inicio_play = Some(Instant::now());
-                                }
-                            }
+                            self.buscar_posicion(position_seconds);
                         }
                         if let Some(rep) = &self.reproductor {
                             if is_playing && self.estado != EstadoReproduccion::Reproduciendo {
@@ -1990,6 +2169,7 @@ impl RustTuneApp {
                 }
                 self.playlist_seleccionada = None;
                 self.medias_playlist_actual.clear();
+                self.medias_playlist_id = None;
                 self.rx_eliminar_playlist = None;
                 self.cargar_playlists();
             }
@@ -2079,14 +2259,18 @@ impl RustTuneApp {
     // ===== Canciones de una playlist y eliminación individual =====
 
     fn cargar_medias_de_playlist(&mut self, playlist_id: ObjectId) {
-        let Some(mongo) = self.mongo.clone() else { return };
+        let Some(mongo) = self.mongo.clone() else {
+            return;
+        };
+        self.medias_playlist_id = Some(playlist_id);
+        self.medias_playlist_actual.clear();
         let (tx, rx) = mpsc::channel();
         crate::runtime().spawn(async move {
             let r = async {
                 let p = mongo
                     .obtener_playlist(&playlist_id)
                     .await?
-                    .ok_or_else(|| "Playlist no existe".to_string())?;
+                    .ok_or_else(|| "La lista de reproducción no existe".to_string())?;
                 let mut items: Vec<(ObjectId, String)> = Vec::with_capacity(p.media_ids.len());
                 for mid in &p.media_ids {
                     match mongo.obtener_media_por_id(mid).await? {
@@ -2097,7 +2281,7 @@ impl RustTuneApp {
                 Ok::<Vec<(ObjectId, String)>, String>(items)
             }
             .await;
-            let _ = tx.send(r);
+            let _ = tx.send((playlist_id, r));
         });
         self.rx_medias_playlist = Some(rx);
     }
@@ -2107,12 +2291,16 @@ impl RustTuneApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(items)) => {
-                self.medias_playlist_actual = items;
+            Ok((playlist_id, Ok(items))) => {
+                if self.medias_playlist_id == Some(playlist_id) {
+                    self.medias_playlist_actual = items;
+                }
                 self.rx_medias_playlist = None;
             }
-            Ok(Err(e)) => {
-                self.mensaje_error = Some(format!("Error cargando canciones: {e}"));
+            Ok((playlist_id, Err(e))) => {
+                if self.medias_playlist_id == Some(playlist_id) {
+                    self.mensaje_error = Some(format!("Error cargando canciones: {e}"));
+                }
                 self.rx_medias_playlist = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -2237,16 +2425,19 @@ impl RustTuneApp {
 
 fn format_tiempo(segundos: f64) -> String {
     let total = segundos.max(0.0) as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
+    format!("{:02}  {:02}", total / 60, total % 60)
 }
-
+fn format_tiempo_points(segundos: f64) -> String {
+    let total = segundos.max(0.0) as u64;
+    format!("{:02} : {:02}", total / 60, total % 60)
+}
 fn id_corto(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
 }
 
 fn escala_responsiva(size: egui::Vec2) -> f32 {
-    (size.x / SKIN_WIDTH)
-        .min(size.y / SKIN_HEIGHT)
+    ((size.x - FRAME_WIDTH) / SKIN_WIDTH)
+        .min((size.y - FRAME_HEIGHT) / SKIN_HEIGHT)
         .clamp(0.75, 2.0)
 }
 
@@ -2293,6 +2484,7 @@ pub(crate) fn configurar_fuente_times_new_roman(ctx: &egui::Context) -> Result<(
 fn configurar_visuales_gothamp(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = egui::Color32::BLACK;
+    visuals.window_corner_radius = egui::CornerRadius::ZERO;
     visuals.panel_fill = egui::Color32::BLACK;
     visuals.extreme_bg_color = egui::Color32::BLACK;
     visuals.faint_bg_color = egui::Color32::from_rgb(47, 47, 49);
@@ -2304,19 +2496,29 @@ fn configurar_visuales_gothamp(ctx: &egui::Context) {
         egui::Stroke::new(1.0, egui::Color32::from_rgb(128, 0, 0));
     visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(47, 47, 49);
     visuals.widgets.inactive.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(149, 149, 149));
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 54));
+    visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(92, 22, 28));
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(84, 84, 86);
-    visuals.widgets.hovered.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(165, 165, 165));
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 54));
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(84, 84, 86);
-    visuals.widgets.active.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(165, 165, 165));
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 54));
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::ZERO;
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::ZERO;
+    visuals.widgets.active.corner_radius = egui::CornerRadius::ZERO;
     ctx.set_visuals(visuals);
     ctx.style_mut_of(ctx.theme(), |style| {
         style.override_font_id = Some(egui::FontId::proportional(11.0));
         style.spacing.item_spacing = egui::vec2(4.0, 3.0);
         style.spacing.button_padding = egui::vec2(4.0, 2.0);
         style.spacing.interact_size.y = 18.0;
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(47, 47, 49);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     });
 }
 
@@ -2422,9 +2624,18 @@ mod skin_tests {
 
     #[test]
     fn responsive_zoom_fits_the_skin_and_caps_extremes() {
-        assert_eq!(escala_responsiva(eframe::egui::vec2(280.0, 540.0)), 1.0);
-        assert_eq!(escala_responsiva(eframe::egui::vec2(1920.0, 1080.0)), 2.0);
-        assert_eq!(escala_responsiva(eframe::egui::vec2(210.0, 405.0)), 0.75);
+        assert_eq!(
+            escala_responsiva(eframe::egui::vec2(306.0, 542.0)),
+            1.0
+        );
+        assert_eq!(
+            escala_responsiva(eframe::egui::vec2(1920.0, 1082.0)),
+            2.0
+        );
+        assert_eq!(
+            escala_responsiva(eframe::egui::vec2(236.0, 407.0)),
+            0.75
+        );
     }
 
     #[cfg(target_os = "windows")]
