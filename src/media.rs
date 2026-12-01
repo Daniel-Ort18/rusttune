@@ -11,6 +11,7 @@ pub struct AudioDescargado {
     pub duracion_segundos: Option<u64>, // Ahora guardamos la duración real
     pub bytes: Vec<u8>,
 }
+
 /// Obtiene solo los metadatos (título, duración) sin descargar el audio.
 pub fn obtener_metadatos(
     url: &str,
@@ -37,18 +38,12 @@ pub fn obtener_metadatos(
     Ok((titulo, duracion))
 }
 
-
 /// Descarga el audio de una URL usando el `yt-dlp` local y lo convierte a MP3.
 /// Es una función bloqueante; debe llamarse desde un hilo aparte.
 pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDescargado, String> {
     // 1. Obtener título y duración en una sola llamada a yt-dlp.
-    //    `--print` puede usarse varias veces: cada uno añade una línea al stdout.
     let info_output = Command::new(&binarios.yt_dlp)
-        .args([
-            "--print", "%(title)s",
-            "--print", "%(duration)s",
-            url,
-        ])
+        .args(["--print", "%(title)s", "--print", "%(duration)s", url])
         .output()
         .map_err(|e| format!("No se pudo ejecutar yt-dlp local: {e}"))?;
 
@@ -57,12 +52,7 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
     let titulo = lineas.next().unwrap_or("").trim().to_string();
     let duracion_linea = lineas.next().unwrap_or("").trim();
 
-    // `duration` puede ser "NA" (transmisiones en vivo, contenido no disponible...).
-    // En ese caso, dejamos `None`.
-    let duracion_segundos = duracion_linea
-        .parse::<f64>()
-        .ok()
-        .map(|d| d.round() as u64);
+    let duracion_segundos = duracion_linea.parse::<f64>().ok().map(|d| d.round() as u64);
 
     if titulo.is_empty() {
         let stderr = String::from_utf8_lossy(&info_output.stderr);
@@ -92,11 +82,15 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
     // 4. Ejecutar yt-dlp forzando conversión a MP3 real.
     let output = Command::new(&binarios.yt_dlp)
         .args([
-            "--ffmpeg-location", &ffmpeg_dir_str,
+            "--ffmpeg-location",
+            &ffmpeg_dir_str,
             "-x",
-            "--audio-format", "mp3",
-            "--audio-quality", "0",
-            "-o", &ruta_str,
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "0",
+            "-o",
+            &ruta_str,
             url,
         ])
         .output()
@@ -109,8 +103,8 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
     }
 
     // 5. Leer bytes del MP3 generado y limpiar el temporal.
-    let bytes = std::fs::read(&ruta_salida)
-        .map_err(|e| format!("Error al leer el archivo generado: {e}"))?;
+    let bytes =
+        std::fs::read(&ruta_salida).map_err(|e| format!("Error al leer el archivo generado: {e}"))?;
     let _ = std::fs::remove_file(&ruta_salida);
 
     Ok(AudioDescargado {
@@ -136,7 +130,12 @@ impl Reproductor {
             player,
         })
     }
-        /// Intenta buscar una posición en segundos en la fuente actual.
+
+    /// Ajusta el volumen del reproductor (0.0 = silencio, 1.0 = máximo).
+    pub fn set_volume(&self, volumen: f32) {
+        self.player.set_volume(volumen.clamp(0.0, 1.0));
+    }
+    /// Intenta buscar una posición en segundos en la fuente actual.
     /// Devuelve `Ok(())` aunque el códec no soporte seek (falla silenciosamente).
     pub fn buscar(&self, segundos: f64) -> Result<(), String> {
         use std::time::Duration;
@@ -148,8 +147,7 @@ impl Reproductor {
     pub fn reproducir(&self, bytes: &[u8]) -> Result<(), String> {
         let datos: Arc<[u8]> = Arc::from(bytes);
         let cursor = Cursor::new(datos);
-        let source = Decoder::new(cursor)
-            .map_err(|e| format!("Error al decodificar audio: {e}"))?;
+        let source = Decoder::new(cursor).map_err(|e| format!("Error al decodificar audio: {e}"))?;
         self.player.stop();
         self.player.append(source);
         self.player.play();
