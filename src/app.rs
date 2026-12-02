@@ -48,6 +48,14 @@ enum PanelTab {
     Cuenta,
 }
 
+fn siguiente_estado_pestana(actual: PanelTab, abierta: bool, destino: PanelTab) -> (PanelTab, bool) {
+    if abierta && actual == destino {
+        (actual, false)
+    } else {
+        (destino, true)
+    }
+}
+
 /// Modo de repetición del reproductor.
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
 enum ModoRepeticion {
@@ -77,6 +85,7 @@ impl ModoRepeticion {
 
 const SKIN_WIDTH: f32 = 280.0;
 const SKIN_HEIGHT: f32 = 540.0;
+const PLAYER_HEIGHT: f32 = 116.0;
 const QUEUE_ROW_HEIGHT: f32 = 20.0;
 const FRAME_LEFT_WIDTH: f32 = 11.0;
 const FRAME_RIGHT_WIDTH: f32 = 15.0;
@@ -175,6 +184,8 @@ pub struct RustTuneApp {
     skin_buttons: Option<egui::TextureHandle>,
     skin_playlist: Option<egui::TextureHandle>,
     panel_tab: PanelTab,
+    panel_abierto: bool,
+    altura_panel_aplicada: bool,
 }
 
 impl Default for RustTuneApp {
@@ -281,6 +292,8 @@ impl Default for RustTuneApp {
             skin_buttons: None,
             skin_playlist: None,
             panel_tab: PanelTab::Reproduccion,
+            panel_abierto: false,
+            altura_panel_aplicada: false,
         }
     }
 }
@@ -305,7 +318,7 @@ impl eframe::App for RustTuneApp {
         let ctx = ui.ctx().clone();
         self.cargar_skin(&ctx);
         configurar_visuales_gothamp(&ctx);
-        actualizar_zoom_responsivo(&ctx);
+        actualizar_zoom_responsivo(&ctx, self.panel_abierto);
 
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
         let toggle_fullscreen = ctx.input(|input| input.key_pressed(egui::Key::F11));
@@ -350,9 +363,14 @@ impl eframe::App for RustTuneApp {
                     available.max
                         - egui::vec2(FRAME_RIGHT_WIDTH, FRAME_VERTICAL_WIDTH),
                 );
+                let panel_height = if self.panel_abierto {
+                    SKIN_HEIGHT
+                } else {
+                    PLAYER_HEIGHT
+                };
                 let size = egui::vec2(
                     SKIN_WIDTH.min(inner_rect.width()),
-                    SKIN_HEIGHT.min(inner_rect.height()),
+                    panel_height.min(inner_rect.height()),
                 );
                 let origin = inner_rect.min + (inner_rect.size() - size) * 0.5;
                 let skin_rect = egui::Rect::from_min_size(origin, size);
@@ -364,10 +382,29 @@ impl eframe::App for RustTuneApp {
                     |ui| {
                         ui.set_width(SKIN_WIDTH);
                         self.ui_skin_player(ui);
-                        self.ui_playlist_workspace(ui);
+                        if self.panel_abierto {
+                            self.ui_playlist_workspace(ui);
+                        }
                     },
                 );
             });
+
+        if self.altura_panel_aplicada != self.panel_abierto && !fullscreen {
+            let width = ctx.input(|input| {
+                input
+                    .viewport()
+                    .inner_rect
+                    .map(|rect| rect.width())
+                    .unwrap_or(306.0)
+            });
+            let height = if self.panel_abierto {
+                SKIN_HEIGHT + FRAME_HEIGHT
+            } else {
+                PLAYER_HEIGHT + FRAME_HEIGHT
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+            self.altura_panel_aplicada = self.panel_abierto;
+        }
 
         let window_border = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -446,6 +483,16 @@ impl eframe::App for RustTuneApp {
 }
 
 impl RustTuneApp {
+    fn alternar_pestana(&mut self, tab: PanelTab) {
+        (self.panel_tab, self.panel_abierto) =
+            siguiente_estado_pestana(self.panel_tab, self.panel_abierto, tab);
+    }
+
+    fn abrir_pestana(&mut self, tab: PanelTab) {
+        self.panel_tab = tab;
+        self.panel_abierto = true;
+    }
+
     fn cargar_skin(&mut self, ctx: &egui::Context) {
         if self.skin_main.is_none() {
             let image = decodificar_bmp(include_bytes!("../assets/gothamp/main.bmp"), false)
@@ -494,6 +541,19 @@ impl RustTuneApp {
             egui::FontId::proportional(8.0),
             egui::Color32::from_rgb(220, 48, 54),
         );
+        let playback_tab_rect =
+            egui::Rect::from_min_size(rect.min + egui::vec2(181.0, 51.0), egui::vec2(24.0, 24.0));
+        if ui
+            .interact(
+                playback_tab_rect,
+                ui.scope_id().with("gothamp-playback-tab"),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Reproducción")
+            .clicked()
+        {
+            self.alternar_pestana(PanelTab::Reproduccion);
+        }
         painter.text(
             rect.min + egui::vec2(59.0, 40.0),
             egui::Align2::LEFT_CENTER,
@@ -575,7 +635,7 @@ impl RustTuneApp {
             egui::Sense::click(),
         );
         let icon = fullscreen_rect.shrink(3.0);
-        let icon_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 54));
+        let icon_stroke = egui::Stroke::new(0.0, egui::Color32::from_rgb(220, 48, 54));
         ui.painter()
             .line_segment([icon.left_top(), icon.right_top()], icon_stroke);
         ui.painter()
@@ -594,7 +654,34 @@ impl RustTuneApp {
                 .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
 
-        for (index, x) in [216.0, 241.0].into_iter().enumerate() {
+        let account_rect =
+            egui::Rect::from_min_size(rect.min + egui::vec2(260.0, 87.0), egui::vec2(24.0, 24.0));
+        if ui
+            .interact(
+                account_rect,
+                ui.scope_id().with("gothamp-account-shortcut"),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Cuenta")
+            .clicked()
+        {
+            self.alternar_pestana(PanelTab::Cuenta);
+        }
+
+        let add_track_rect =
+            egui::Rect::from_min_size(rect.min + egui::vec2(167.0, 85.0), egui::vec2(22.0, 22.0));
+        let add_track_response = ui
+            .interact(
+                add_track_rect,
+                ui.scope_id().with("gothamp-add-current-track"),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Añadir la canción actual a la lista seleccionada");
+        if add_track_response.clicked() {
+            self.agregar_cancion_actual_a_lista();
+        }
+
+        for (index, x) in [189.0, 214.0].into_iter().enumerate() {
             let panel_rect =
                 egui::Rect::from_min_size(rect.min + egui::vec2(x, 87.0), egui::vec2(22.0, 18.0));
             let response = ui.interact(
@@ -605,11 +692,12 @@ impl RustTuneApp {
             let response = response
                 .on_hover_text(if index == 0 { "Listas" } else { "Escucha compartida" });
             if response.clicked() {
-                self.panel_tab = if index == 0 {
+                let tab = if index == 0 {
                     PanelTab::Playlists
                 } else {
                     PanelTab::Compartida
                 };
+                self.alternar_pestana(tab);
             }
         }
     }
@@ -678,7 +766,7 @@ impl RustTuneApp {
                             ] {
                                 let selected = self.panel_tab == tab;
                                 if ui.selectable_label(selected, label).clicked() {
-                                    self.panel_tab = tab;
+                                    self.alternar_pestana(tab);
                                 }
                             }
                         });
@@ -907,7 +995,7 @@ impl RustTuneApp {
         if self.estado_usuario != EstadoUsuario::Identificado {
             ui.label("IDENTIFÍCATE PARA VER TUS LISTAS.");
             if ui.button("IR A CUENTA").clicked() {
-                self.panel_tab = PanelTab::Cuenta;
+                self.abrir_pestana(PanelTab::Cuenta);
             }
         } else if !self.mongo_listo {
             ui.label("MONGODB NO DISPONIBLE.");
@@ -921,7 +1009,7 @@ impl RustTuneApp {
         if self.estado_usuario != EstadoUsuario::Identificado {
             ui.label("IDENTIFÍCATE PARA USAR LA ESCUCHA COMPARTIDA.");
             if ui.button("IR A CUENTA").clicked() {
-                self.panel_tab = PanelTab::Cuenta;
+                self.abrir_pestana(PanelTab::Cuenta);
             }
             return;
         }
@@ -1094,6 +1182,50 @@ impl RustTuneApp {
             4 => self.siguiente_cancion(),
             _ => {}
         }
+    }
+
+    fn cancion_actual_id(&self) -> Option<ObjectId> {
+        if let Some(playlist_id) = self.playlist_reproduciendo {
+            if self.medias_playlist_id == Some(playlist_id) {
+                return self
+                    .medias_playlist_actual
+                    .get(self.indice_reproduciendo)
+                    .map(|(media_id, _)| *media_id);
+            }
+        }
+
+        if self.rx_media_insertado.is_none() {
+            self.ultimo_media_id
+        } else {
+            None
+        }
+    }
+
+    fn agregar_cancion_actual_a_lista(&mut self) {
+        let Some(playlist_id) = self.playlist_seleccionada else {
+            self.abrir_pestana(PanelTab::Playlists);
+            self.mensaje_error = Some("Selecciona una lista de reproducción.".into());
+            return;
+        };
+        let Some(media_id) = self.cancion_actual_id() else {
+            self.mensaje_error = Some("No hay una canción actual lista para añadir.".into());
+            return;
+        };
+        if self.rx_agregar_a_playlist.is_some() {
+            return;
+        }
+        if self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == Some(playlist_id))
+            .is_some_and(|playlist| playlist.media_ids.contains(&media_id))
+        {
+            self.mensaje_error = Some("La canción ya está en esta lista.".into());
+            return;
+        }
+
+        self.mensaje_error = None;
+        self.agregar_a_playlist(playlist_id, media_id);
     }
 
     fn posicion_actual(&self) -> f64 {
@@ -1320,7 +1452,7 @@ impl RustTuneApp {
                     ui.horizontal(|ui| {
                         let title = p.nombre.chars().take(14).collect::<String>();
                         ui.label(
-                            egui::RichText::new(format!("{:02} // {}", p.media_ids.len(), title))
+                            egui::RichText::new(format!("{:02} canciones - {}", p.media_ids.len(), title))
                                 .color(egui::Color32::from_rgb(201, 193, 193)),
                         );
                     });
@@ -1348,8 +1480,8 @@ impl RustTuneApp {
             }
         }
 
-        match (self.playlist_seleccionada, self.ultimo_media_id) {
-            (Some(pid), Some(mid)) => {
+        match (self.playlist_seleccionada, self.cancion_actual_id()) {
+            (Some(pid), Some(_)) => {
                 let nom = self
                     .playlists
                     .iter()
@@ -1363,7 +1495,7 @@ impl RustTuneApp {
                     ))
                     .clicked()
                 {
-                    self.agregar_a_playlist(pid, mid);
+                    self.agregar_cancion_actual_a_lista();
                 }
             }
             (None, _) => {
@@ -1688,6 +1820,7 @@ impl RustTuneApp {
         self.rx_descarga = Some(rx);
         self.estado = EstadoReproduccion::Descargando;
         self.mensaje_error = None;
+        self.ultimo_media_id = None;
         self.posicion_base = 0.0;
         self.tiempo_inicio_play = None;
         self.seek_pos = 0.0;
@@ -2435,16 +2568,21 @@ fn id_corto(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
 }
 
-fn escala_responsiva(size: egui::Vec2) -> f32 {
+fn escala_responsiva(size: egui::Vec2, skin_height: f32) -> f32 {
     ((size.x - FRAME_WIDTH) / SKIN_WIDTH)
-        .min((size.y - FRAME_HEIGHT) / SKIN_HEIGHT)
+        .min((size.y - FRAME_HEIGHT) / skin_height)
         .clamp(0.75, 2.0)
 }
 
-fn actualizar_zoom_responsivo(ctx: &egui::Context) {
+fn actualizar_zoom_responsivo(ctx: &egui::Context, panel_abierto: bool) {
     let zoom_actual = ctx.zoom_factor();
     let size_sin_zoom = ctx.content_rect().size() * zoom_actual;
-    let zoom_objetivo = escala_responsiva(size_sin_zoom);
+    let panel_height = if panel_abierto {
+        SKIN_HEIGHT
+    } else {
+        PLAYER_HEIGHT
+    };
+    let zoom_objetivo = escala_responsiva(size_sin_zoom, panel_height);
     if (zoom_objetivo - zoom_actual).abs() > 0.01 {
         ctx.set_zoom_factor(zoom_objetivo);
     }
@@ -2602,7 +2740,26 @@ fn decodificar_bmp(bytes: &[u8], negro_transparente: bool) -> Result<egui::Color
 
 #[cfg(test)]
 mod skin_tests {
-    use super::{configurar_fuente_times_new_roman, decodificar_bmp, escala_responsiva, id_corto};
+    use super::{
+        configurar_fuente_times_new_roman, decodificar_bmp, escala_responsiva, id_corto,
+        siguiente_estado_pestana, PanelTab, PLAYER_HEIGHT, SKIN_HEIGHT,
+    };
+
+    #[test]
+    fn panel_tabs_open_switch_and_collapse() {
+        let (tab, abierta) =
+            siguiente_estado_pestana(PanelTab::Reproduccion, false, PanelTab::Playlists);
+        assert!(tab == PanelTab::Playlists);
+        assert!(abierta);
+
+        let (tab, abierta) = siguiente_estado_pestana(tab, abierta, PanelTab::Playlists);
+        assert!(tab == PanelTab::Playlists);
+        assert!(!abierta);
+
+        let (tab, abierta) = siguiente_estado_pestana(tab, abierta, PanelTab::Cuenta);
+        assert!(tab == PanelTab::Cuenta);
+        assert!(abierta);
+    }
 
     #[test]
     fn gothamp_player_and_button_bitmaps_decode() {
@@ -2625,16 +2782,20 @@ mod skin_tests {
     #[test]
     fn responsive_zoom_fits_the_skin_and_caps_extremes() {
         assert_eq!(
-            escala_responsiva(eframe::egui::vec2(306.0, 542.0)),
+            escala_responsiva(eframe::egui::vec2(306.0, 542.0), SKIN_HEIGHT),
             1.0
         );
         assert_eq!(
-            escala_responsiva(eframe::egui::vec2(1920.0, 1082.0)),
+            escala_responsiva(eframe::egui::vec2(1920.0, 1082.0), SKIN_HEIGHT),
             2.0
         );
         assert_eq!(
-            escala_responsiva(eframe::egui::vec2(236.0, 407.0)),
+            escala_responsiva(eframe::egui::vec2(236.0, 407.0), SKIN_HEIGHT),
             0.75
+        );
+        assert_eq!(
+            escala_responsiva(eframe::egui::vec2(306.0, 118.0), PLAYER_HEIGHT),
+            1.0
         );
     }
 
