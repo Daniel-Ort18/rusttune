@@ -1,11 +1,10 @@
-// src/db/supabase.rs
+// ===== Cliente REST y modelos de Supabase =====
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Cliente de Supabase que usa la API REST (PostgREST).
-/// Es barato de clonar (internamente el `reqwest::Client` usa `Arc`).
+/// Encapsula solicitudes REST autenticadas hacia Supabase.
 #[derive(Clone)]
 pub struct SupabaseClientWrapper {
     http: Client,
@@ -13,7 +12,7 @@ pub struct SupabaseClientWrapper {
     anon_key: String,
 }
 
-// ---------- Modelos de datos ----------
+// ===== Modelos de usuarios y sesiones compartidas =====
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct User {
@@ -35,7 +34,7 @@ pub struct SharedSession {
 }
 
 impl SupabaseClientWrapper {
-    /// Crea el cliente a partir de la URL y la anon key del proyecto.
+    /// Construye el cliente HTTP usando la URL y clave pública del proyecto.
     pub fn conectar(url: &str, anon_key: &str) -> Result<Self, String> {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -49,12 +48,14 @@ impl SupabaseClientWrapper {
         })
     }
 
-    // ---------- Helpers internos ----------
+    // ===== Construcción de solicitudes y respuestas =====
 
+    /// Construye la URL REST para una tabla.
     fn endpoint(&self, tabla: &str) -> String {
         format!("{}/rest/v1/{}", self.base_url, tabla)
     }
 
+    /// Añade autenticación y encabezados JSON a una solicitud.
     fn request(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         builder
             .header("apikey", &self.anon_key)
@@ -62,6 +63,7 @@ impl SupabaseClientWrapper {
             .header("Content-Type", "application/json")
     }
 
+    /// Valida la respuesta y la convierte al tipo solicitado.
     async fn manejar_respuesta<T: for<'de> Deserialize<'de>>(
         &self,
         resp: reqwest::Response,
@@ -77,9 +79,9 @@ impl SupabaseClientWrapper {
             .map_err(|e| format!("Error al parsear respuesta de {contexto}: {e}"))
     }
 
-    // ---------- CRUD `users` ----------
+    // ===== Operaciones de usuarios =====
 
-    /// Inserta un usuario y devuelve su id generado por Supabase.
+    /// Inserta un usuario y devuelve el identificador generado.
     pub async fn insertar_usuario(&self, username: &str) -> Result<Uuid, String> {
         let resp = self
             .request(self.http.post(self.endpoint("users")))
@@ -99,7 +101,7 @@ impl SupabaseClientWrapper {
             .ok_or_else(|| "Supabase no devolvió el usuario insertado".to_string())
     }
 
-    /// Busca un usuario por username. Devuelve `None` si no existe.
+    /// Busca un usuario por nombre y devuelve `None` si no existe.
     pub async fn buscar_usuario_por_username(
         &self,
         username: &str,
@@ -117,9 +119,9 @@ impl SupabaseClientWrapper {
         Ok(rows.into_iter().next())
     }
 
-    // ---------- CRUD `shared_sessions` ----------
+    // ===== Operaciones de sesiones compartidas =====
 
-    /// Crea una nueva sesión de escucha compartida.
+    /// Crea una sesión de escucha compartida para una lista.
     pub async fn crear_sesion(
         &self,
         playlist_id: &str,
@@ -146,7 +148,7 @@ impl SupabaseClientWrapper {
             .ok_or_else(|| "Supabase no devolvió la sesión creada".to_string())
     }
 
-        /// Asigna un guest y pone status='invited' (notificación pendiente).
+    /// Asigna un invitado y marca la sesión como pendiente de aceptación.
     pub async fn asignar_guest(&self, session_id: Uuid, guest_id: Uuid) -> Result<(), String> {
         let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
         let resp = self.request(self.http.patch(url))
@@ -159,7 +161,7 @@ impl SupabaseClientWrapper {
         Ok(())
     }
 
-    /// Lista las sesiones activas donde el usuario es host o guest.
+    /// Lista sesiones activas donde el usuario participa como anfitrión o invitado.
     pub async fn listar_sesiones_usuario(&self, user_id: Uuid) -> Result<Vec<SharedSession>, String> {
         let url = format!(
             "{}?or=(host_id.eq.{},guest_id.eq.{})&status=eq.active&select=*&order=created_at.desc",
@@ -170,7 +172,7 @@ impl SupabaseClientWrapper {
         self.manejar_respuesta(resp, "SELECT sessions").await
     }
 
-    /// Lista las invitaciones pendientes (status='invited') para el usuario.
+    /// Lista invitaciones pendientes dirigidas al usuario.
     pub async fn listar_invitaciones_pendientes(&self, user_id: Uuid) -> Result<Vec<SharedSession>, String> {
         let url = format!(
             "{}?guest_id=eq.{}&status=eq.invited&select=*",
@@ -181,7 +183,7 @@ impl SupabaseClientWrapper {
         self.manejar_respuesta(resp, "SELECT invitations").await
     }
 
-    /// Acepta una invitación: status → 'active'.
+    /// Marca una invitación como aceptada y activa.
     pub async fn aceptar_invitacion(&self, session_id: Uuid) -> Result<(), String> {
         let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
         let resp = self.request(self.http.patch(url))
@@ -194,7 +196,7 @@ impl SupabaseClientWrapper {
         Ok(())
     }
 
-    /// Rechaza una invitación: status → 'cancelled' y limpia guest_id.
+    /// Cancela la invitación y elimina la referencia al invitado.
     pub async fn rechazar_invitacion(&self, session_id: Uuid) -> Result<(), String> {
         let url = format!("{}?id=eq.{}", self.endpoint("shared_sessions"), session_id);
         let resp = self.request(self.http.patch(url))

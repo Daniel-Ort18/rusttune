@@ -1,4 +1,4 @@
-// src/shared/server.rs
+// ===== Servidor WebSocket y estado compartido =====
 use axum::{
     extract::{
         ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
@@ -32,6 +32,7 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Inicializa los canales y cachés de sesiones.
     pub fn nuevo() -> Self {
         Self {
             canales: Arc::new(Mutex::new(HashMap::new())),
@@ -39,6 +40,7 @@ impl ServerState {
         }
     }
 
+    /// Obtiene el canal de una sesión o lo crea si aún no existe.
     fn obtener_o_crear_canal(&self, session_id: Uuid) -> broadcast::Sender<Utf8Bytes> {
         let mut canales = self.canales.lock().unwrap();
         canales
@@ -47,6 +49,7 @@ impl ServerState {
             .clone()
     }
 
+    /// Elimina los datos de una sesión cuando todos sus clientes salen.
     fn limpiar_si_vacio(&self, session_id: Uuid, canal: &broadcast::Sender<Utf8Bytes>) {
         if canal.receiver_count() == 0 {
             self.canales.lock().unwrap().remove(&session_id);
@@ -55,6 +58,7 @@ impl ServerState {
     }
 }
 
+/// Inicia el servidor HTTP y registra la ruta WebSocket.
 pub async fn iniciar_servidor(puerto: u16) -> Result<(), String> {
     let state = ServerState::nuevo();
     let app = Router::new()
@@ -72,6 +76,7 @@ pub async fn iniciar_servidor(puerto: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Actualiza la conexión WebSocket con su identificador y estado compartido.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(session_id): Path<Uuid>,
@@ -80,6 +85,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, session_id, state))
 }
 
+/// Sincroniza el estado inicial y retransmite eventos entre clientes.
 async fn handle_socket(socket: WebSocket, session_id: Uuid, state: ServerState) {
     let (mut sender, mut receiver) = socket.split();
     let canal = state.obtener_o_crear_canal(session_id);
@@ -87,8 +93,7 @@ async fn handle_socket(socket: WebSocket, session_id: Uuid, state: ServerState) 
 
     println!("🔗 Cliente conectado a la sesión {session_id}");
 
-    // Enviar el estado cacheado al nuevo cliente ANTES de spawnear las tareas.
-    // Así el guest que se une tarde recibe la posición actual del host.
+    // ===== Sincronización inicial del cliente entrante =====
     let estado = {
         let cache = state.cache.lock().unwrap();
         cache.get(&session_id).cloned().unwrap_or_default()
@@ -118,7 +123,7 @@ async fn handle_socket(socket: WebSocket, session_id: Uuid, state: ServerState) 
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             if let Message::Text(texto) = msg {
-                // Actualizar el cache con el nuevo estado.
+                // Actualiza la caché para sincronizar a quienes se conecten después.
                 if let Ok(mensaje) = serde_json::from_str::<MensajeWs>(&texto) {
                     let mut cache = cache_clone.lock().unwrap();
                     let estado = cache.entry(session_id).or_default();

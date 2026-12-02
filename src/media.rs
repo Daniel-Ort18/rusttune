@@ -1,18 +1,18 @@
-// src/media.rs
+// ===== Descarga y reproducción de audio =====
 use crate::setup::RutasBinarios;
 use rodio::{Decoder, DeviceSinkBuilder, Player};
 use std::io::Cursor;
 use std::process::Command;
 use std::sync::Arc;
 
-/// Resultado de una descarga de audio.
+/// Contiene título, duración y bytes del audio descargado.
 pub struct AudioDescargado {
     pub titulo: String,
-    pub duracion_segundos: Option<u64>, // Ahora guardamos la duración real
+    pub duracion_segundos: Option<u64>, // Duración detectada por yt-dlp, si está disponible.
     pub bytes: Vec<u8>,
 }
 
-/// Obtiene solo los metadatos (título, duración) sin descargar el audio.
+/// Obtiene título y duración sin descargar el archivo de audio.
 pub fn obtener_metadatos(
     url: &str,
     binarios: &RutasBinarios,
@@ -38,10 +38,10 @@ pub fn obtener_metadatos(
     Ok((titulo, duracion))
 }
 
-/// Descarga el audio de una URL usando el `yt-dlp` local y lo convierte a MP3.
-/// Es una función bloqueante; debe llamarse desde un hilo aparte.
+/// Descarga y convierte audio a MP3 usando los binarios locales.
+/// Es bloqueante y debe ejecutarse en un hilo independiente.
 pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDescargado, String> {
-    // 1. Obtener título y duración en una sola llamada a yt-dlp.
+    // ===== Obtención de metadatos =====
     let info_output = Command::new(&binarios.yt_dlp)
         .args(["--print", "%(title)s", "--print", "%(duration)s", url])
         .output()
@@ -59,7 +59,7 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
         return Err(format!("yt-dlp no devolvió título. Detalles: {stderr}"));
     }
 
-    // 2. Ruta temporal única para el archivo MP3.
+    // ===== Preparación del archivo temporal =====
     let mut ruta_salida = std::env::temp_dir();
     ruta_salida.push(format!(
         "rusttune_{}_{}.mp3",
@@ -71,7 +71,7 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
     ));
     let ruta_str = ruta_salida.to_string_lossy().to_string();
 
-    // 3. Directorio donde vive el ffmpeg local (para que yt-dlp lo encuentre).
+    // ===== Localización del conversor ffmpeg =====
     let ffmpeg_dir = binarios
         .ffmpeg
         .parent()
@@ -79,7 +79,7 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let ffmpeg_dir_str = ffmpeg_dir.to_string_lossy().to_string();
 
-    // 4. Ejecutar yt-dlp forzando conversión a MP3 real.
+    // ===== Descarga y conversión a MP3 =====
     let output = Command::new(&binarios.yt_dlp)
         .args([
             "--ffmpeg-location",
@@ -102,7 +102,7 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
         return Err(format!("yt-dlp falló: {stderr}"));
     }
 
-    // 5. Leer bytes del MP3 generado y limpiar el temporal.
+    // ===== Lectura del resultado y limpieza temporal =====
     let bytes =
         std::fs::read(&ruta_salida).map_err(|e| format!("Error al leer el archivo generado: {e}"))?;
     let _ = std::fs::remove_file(&ruta_salida);
@@ -114,13 +114,14 @@ pub fn descargar_audio(url: &str, binarios: &RutasBinarios) -> Result<AudioDesca
     })
 }
 
-/// Reproductor de audio con `rodio` (API 0.22+).
+/// Administra la salida y los controles de reproducción de audio.
 pub struct Reproductor {
     _stream: rodio::MixerDeviceSink,
     player: Player,
 }
 
 impl Reproductor {
+    /// Abre el dispositivo de audio predeterminado y crea el reproductor.
     pub fn nuevo() -> Result<Self, String> {
         let stream = DeviceSinkBuilder::open_default_sink()
             .map_err(|e| format!("No se pudo abrir el dispositivo de audio: {e}"))?;
@@ -131,12 +132,12 @@ impl Reproductor {
         })
     }
 
-    /// Ajusta el volumen del reproductor (0.0 = silencio, 1.0 = máximo).
+    /// Ajusta el volumen entre silencio y nivel máximo.
     pub fn set_volume(&self, volumen: f32) {
         self.player.set_volume(volumen.clamp(0.0, 1.0));
     }
-    /// Intenta buscar una posición en segundos en la fuente actual.
-    /// Devuelve un error si el formato no admite búsqueda o esta falla.
+    /// Busca una posición en segundos dentro de la pista actual.
+    /// Devuelve un error cuando el formato no permite buscar.
     pub fn buscar(&self, segundos: f64) -> Result<(), String> {
         use std::time::Duration;
         self.player
@@ -144,6 +145,7 @@ impl Reproductor {
             .map_err(|e| format!("Seek falló: {e}"))
     }
 
+    /// Decodifica y reproduce audio MP3 almacenado en memoria.
     pub fn reproducir(&self, bytes: &[u8]) -> Result<(), String> {
         let datos: Arc<[u8]> = Arc::from(bytes);
         let cursor = Cursor::new(datos);
@@ -161,18 +163,22 @@ impl Reproductor {
         Ok(())
     }
 
+    /// Pausa la reproducción actual.
     pub fn pausar(&self) {
         self.player.pause();
     }
 
+    /// Reanuda la reproducción pausada.
     pub fn reanudar(&self) {
         self.player.play();
     }
 
+    /// Detiene la reproducción y vacía la cola de audio.
     pub fn detener(&self) {
         self.player.stop();
     }
 
+    /// Indica si el reproductor terminó todo el audio en cola.
     pub fn esta_vacio(&self) -> bool {
         self.player.empty()
     }

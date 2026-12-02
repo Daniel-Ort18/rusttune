@@ -1,0 +1,389 @@
+// ===== Identidad, invitaciones y sesiones compartidas =====
+use super::*;
+
+impl RustTuneApp {
+    // ===== Consulta periódica de sesiones e invitaciones =====
+
+    pub(super) fn poll_sesiones_periodico(&mut self) {
+        if self.estado_usuario != EstadoUsuario::Identificado {
+            return;
+        }
+        if self.rx_listar_sesiones.is_some() {
+            return;
+        }
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let Some(uid) = self.usuario_id else { return };
+        let ahora = Instant::now();
+        let debe = self
+            .ultimo_poll_sesiones
+            .map_or(true, |t| ahora.duration_since(t) >= Duration::from_secs(3));
+        if !debe {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = async {
+                let sesiones = sb.listar_sesiones_usuario(uid).await?;
+                let invs = sb.listar_invitaciones_pendientes(uid).await?;
+                Ok::<(Vec<SharedSession>, Vec<SharedSession>), String>((sesiones, invs))
+            }
+            .await;
+            let _ = tx.send(r);
+        });
+        self.rx_listar_sesiones = Some(rx);
+        self.ultimo_poll_sesiones = Some(ahora);
+    }
+
+    pub(super) fn poll_sesiones_resultado(&mut self) {
+        let Some(rx) = &self.rx_listar_sesiones else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((s, i))) => {
+                self.mis_sesiones = s;
+                self.invitaciones_pendientes = i;
+                self.rx_listar_sesiones = None;
+            }
+            Ok(Err(e)) => {
+                eprintln!("Poll sesiones: {e}");
+                self.rx_listar_sesiones = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_listar_sesiones = None;
+            }
+        }
+    }
+
+    pub(super) fn aceptar_invitacion(&mut self, session_id: Uuid) {
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = sb.aceptar_invitacion(session_id).await.map(|_| session_id);
+            let _ = tx.send(r);
+        });
+        self.rx_aceptar_invitacion = Some(rx);
+    }
+
+    pub(super) fn poll_aceptar_invitacion(&mut self) {
+        let Some(rx) = &self.rx_aceptar_invitacion else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(sid)) => {
+                self.invitaciones_pendientes.retain(|i| i.id != sid);
+                self.rx_aceptar_invitacion = None;
+                self.conectar_al_ws(sid, false);
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error aceptando: {e}"));
+                self.rx_aceptar_invitacion = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_aceptar_invitacion = None;
+            }
+        }
+    }
+
+    pub(super) fn rechazar_invitacion(&mut self, session_id: Uuid) {
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = sb.rechazar_invitacion(session_id).await.map(|_| session_id);
+            let _ = tx.send(r);
+        });
+        self.rx_rechazar_invitacion = Some(rx);
+    }
+
+    pub(super) fn poll_rechazar_invitacion(&mut self) {
+        let Some(rx) = &self.rx_rechazar_invitacion else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(sid)) => {
+                self.invitaciones_pendientes.retain(|i| i.id != sid);
+                self.rx_rechazar_invitacion = None;
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error rechazando: {e}"));
+                self.rx_rechazar_invitacion = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_rechazar_invitacion = None;
+            }
+        }
+    }
+
+    pub(super) fn poll_ws(&mut self) {
+        self.poll_conexion_ws();
+        let mut eventos = Vec::new();
+        if let Some(rx) = &self.rx_ws {
+            while let Ok(m) = rx.try_recv() {
+                eventos.push(m);
+            }
+        }
+        let Some(mi_id) = self.usuario_id else { return };
+        for msg in eventos {
+            if msg.sender_id == mi_id {
+                continue;
+            }
+            match msg.evento {
+                EventoControl::Play { posicion_segundos } => {
+                    if let Some(rep) = &self.reproductor {
+                        rep.reanudar();
+                        self.tiempo_inicio_play = Some(Instant::now());
+                        self.posicion_base = posicion_segundos;
+                        self.estado = EstadoReproduccion::Reproduciendo;
+                    }
+                }
+                EventoControl::Pause { posicion_segundos } => {
+                    if let Some(rep) = &self.reproductor {
+                        rep.pausar();
+                        self.posicion_base = posicion_segundos;
+                        self.tiempo_inicio_play = None;
+                        self.estado = EstadoReproduccion::Pausado;
+                    }
+                }
+                EventoControl::Seek { posicion_segundos } => {
+                    self.buscar_posicion(posicion_segundos);
+                }
+                EventoControl::TrackChange { url } => {
+                    println!("🎵 Cambio de pista remoto: {url}");
+                    self.url_input = url;
+                    self.pending_seek = Some((0.0, true));
+                    self.iniciar_descarga(OrigenCarga::Remoto);
+                }
+                EventoControl::SyncState {
+                    url,
+                    position_seconds,
+                    is_playing,
+                } => {
+                    let misma = url
+                        .as_ref()
+                        .map(|u| u == self.url_input.trim())
+                        .unwrap_or(false);
+                    if !misma {
+                        if let Some(u) = url {
+                            self.url_input = u;
+                            self.pending_seek = Some((position_seconds, is_playing));
+                            self.iniciar_descarga(OrigenCarga::Remoto);
+                        }
+                    } else {
+                        let drift = (self.posicion_actual() - position_seconds).abs();
+                        if drift > 1.0 {
+                            self.buscar_posicion(position_seconds);
+                        }
+                        if let Some(rep) = &self.reproductor {
+                            if is_playing && self.estado != EstadoReproduccion::Reproduciendo {
+                                rep.reanudar();
+                                self.tiempo_inicio_play = Some(Instant::now());
+                                self.estado = EstadoReproduccion::Reproduciendo;
+                            } else if !is_playing
+                                && self.estado == EstadoReproduccion::Reproduciendo
+                            {
+                                rep.pausar();
+                                self.posicion_base = position_seconds;
+                                self.tiempo_inicio_play = None;
+                                self.estado = EstadoReproduccion::Pausado;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn enviar_evento_ws(&self, evento: EventoControl) {
+        let (Some(c), Some(id)) = (&self.cliente_ws, self.usuario_id) else {
+            return;
+        };
+        c.enviar(id, evento);
+    }
+
+    pub(super) fn crear_sesion(&mut self) {
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let Some(host_id) = self.usuario_id else {
+            return;
+        };
+        let Some(pid) = self.playlist_seleccionada else {
+            self.mensaje_error = Some("Selecciona una lista de reproducción.".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = sb.crear_sesion(&pid.to_hex(), host_id).await;
+            let _ = tx.send(r);
+        });
+        self.rx_crear_sesion = Some(rx);
+    }
+
+    pub(super) fn poll_crear_sesion(&mut self) {
+        let Some(rx) = &self.rx_crear_sesion else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(id)) => {
+                println!("🎬 Sesión creada: {id}");
+                self.session_id_actual = Some(id);
+                self.rx_crear_sesion = None;
+                self.conectar_al_ws(id, true);
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error: {e}"));
+                self.rx_crear_sesion = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_crear_sesion = None;
+            }
+        }
+    }
+
+    pub(super) fn conectar_al_ws(&mut self, session_id: Uuid, es_host: bool) {
+        self.es_host = es_host;
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = crate::shared::client::conectar(session_id, 3000).await;
+            let _ = tx.send(r);
+        });
+        self.rx_conexion_ws = Some(rx);
+        self.session_id_actual = Some(session_id);
+        self.estado_ws = EstadoWs::Conectando;
+    }
+
+    pub(super) fn poll_conexion_ws(&mut self) {
+        let Some(rx) = &self.rx_conexion_ws else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((cliente, rx_recv))) => {
+                println!("🔌 Conectado al WebSocket");
+                self.cliente_ws = Some(cliente);
+                self.rx_ws = Some(rx_recv);
+                self.estado_ws = EstadoWs::Conectado;
+                self.rx_conexion_ws = None;
+                if self.es_host {
+                    let url = if self.url_input.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.url_input.clone())
+                    };
+                    self.enviar_evento_ws(EventoControl::SyncState {
+                        url,
+                        position_seconds: self.posicion_actual(),
+                        is_playing: self.estado == EstadoReproduccion::Reproduciendo,
+                    });
+                }
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error WebSocket: {e}"));
+                self.estado_ws = EstadoWs::Desconectado;
+                self.session_id_actual = None;
+                self.rx_conexion_ws = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.estado_ws = EstadoWs::Desconectado;
+                self.rx_conexion_ws = None;
+            }
+        }
+    }
+
+    pub(super) fn desconectar_ws(&mut self) {
+        self.cliente_ws = None;
+        self.rx_ws = None;
+        self.session_id_actual = None;
+        self.estado_ws = EstadoWs::Desconectado;
+        self.es_host = false;
+        self.last_sync = None;
+    }
+
+    pub(super) fn invitar_guest(&mut self) {
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let Some(sid) = self.session_id_actual else {
+            return;
+        };
+        let username = self.guest_username_input.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = async {
+                let user = sb
+                    .buscar_usuario_por_username(&username)
+                    .await?
+                    .ok_or_else(|| format!("Usuario '{username}' no existe"))?;
+                sb.asignar_guest(sid, user.id).await
+            }
+            .await;
+            let _ = tx.send(r);
+        });
+        self.rx_invitar_guest = Some(rx);
+    }
+
+    pub(super) fn poll_invitar_guest(&mut self) {
+        let Some(rx) = &self.rx_invitar_guest else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                println!("✅ Invitación enviada");
+                self.guest_username_input.clear();
+                self.rx_invitar_guest = None;
+            }
+            Ok(Err(e)) => {
+                self.mensaje_error = Some(format!("Error: {e}"));
+                self.rx_invitar_guest = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_invitar_guest = None;
+            }
+        }
+    }
+
+    pub(super) fn identificarme(&mut self) {
+        let Some(sb) = self.supabase.clone() else {
+            return;
+        };
+        let username = self.username_input.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let r = async {
+                if let Some(u) = sb.buscar_usuario_por_username(&username).await? {
+                    return Ok::<Uuid, String>(u.id);
+                }
+                match sb.insertar_usuario(&username).await {
+                    Ok(id) => Ok(id),
+                    Err(_) => {
+                        if let Some(u) = sb.buscar_usuario_por_username(&username).await? {
+                            Ok(u.id)
+                        } else {
+                            Err("No se pudo crear ni encontrar".to_string())
+                        }
+                    }
+                }
+            }
+            .await;
+            let _ = tx.send(r);
+        });
+        self.rx_usuario = Some(rx);
+        self.estado_usuario = EstadoUsuario::Registrando;
+    }
+}

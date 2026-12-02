@@ -1,22 +1,20 @@
-// src/setup.rs
+// ===== Preparación de herramientas externas =====
 use std::path::PathBuf;
 use yt_dlp::Downloader;
 
-/// Rutas a los binarios descargados localmente.
-/// Se deriva `Clone` porque lo necesitamos clonar antes de moverlo al hilo de descarga.
+/// Guarda las rutas locales de yt-dlp y ffmpeg.
 #[derive(Clone)]
 pub struct RutasBinarios {
     pub yt_dlp: PathBuf,
     pub ffmpeg: PathBuf,
 }
 
-/// Asegura que `yt-dlp` y `ffmpeg` estén descargados en la carpeta `libs/`.
-/// Si ya existen, la operación es casi instantánea.
+/// Descarga yt-dlp y ffmpeg cuando aún no están disponibles localmente.
 pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
     let libs_dir = PathBuf::from("libs");
     let output_dir = PathBuf::from("output");
 
-    // `with_new_binaries` descarga yt-dlp y ffmpeg si no existen en `libs_dir`.
+    // ===== Descarga o preparación de binarios =====
     let _downloader = Downloader::with_new_binaries(&libs_dir, &output_dir)
         .await
         .map_err(|e| format!("Error al preparar los binarios: {e}"))?
@@ -24,7 +22,7 @@ pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
         .await
         .map_err(|e| format!("Error al construir el Downloader: {e}"))?;
 
-    // Buscamos los binarios de forma flexible (en la carpeta o en subcarpetas).
+    // ===== Resolución de rutas instaladas =====
     let yt_dlp_path = encontrar_binario(&libs_dir, "yt-dlp")
         .ok_or_else(|| format!("No se encontró yt-dlp en {:?}", libs_dir))?;
     let ffmpeg_path = encontrar_binario(&libs_dir, "ffmpeg")
@@ -36,7 +34,7 @@ pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
     })
 }
 
-/// Busca un binario por nombre (sin extensión) en `base` o en sus subdirectorios de primer nivel.
+/// Busca un ejecutable en la carpeta indicada y sus subcarpetas inmediatas.
 fn encontrar_binario(base: &PathBuf, nombre: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) {
         format!("{nombre}.exe")

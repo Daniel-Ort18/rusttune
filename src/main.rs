@@ -1,4 +1,4 @@
-// src/main.rs
+// ===== Inicio y configuración global =====
 mod app;
 mod db;
 mod media;
@@ -9,9 +9,7 @@ use app::RustTuneApp;
 use eframe::egui;
 use std::sync::OnceLock;
 
-/// Runtime global de Tokio. Se crea una sola vez y vive hasta que la app se cierra.
-/// Esto es crucial para que el driver de MongoDB mantenga vivas sus tareas en
-/// segundo plano (monitoreo del clúster, pool de conexiones, etc.).
+/// Conserva el runtime de Tokio para mantener activas las tareas asíncronas.
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
@@ -20,8 +18,9 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+// ===== Arranque de la interfaz =====
 fn main() -> eframe::Result<()> {
-    // Cargar variables del archivo .env antes de cualquier otra cosa.
+    // Carga configuración local antes de inicializar servicios y ventanas.
     dotenv::dotenv().ok();
 
     let options = eframe::NativeOptions {

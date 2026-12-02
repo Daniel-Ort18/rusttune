@@ -1,4 +1,4 @@
-// src/shared/client.rs
+// ===== Cliente WebSocket y eventos de control =====
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
@@ -10,7 +10,7 @@ pub enum EventoControl {
     Pause { posicion_segundos: f64 },
     Seek { posicion_segundos: f64 },
     TrackChange { url: String },
-    /// Estado completo enviado por el servidor al conectarse y periódicamente por el host.
+    /// Sincroniza pista, posición y reproducción entre participantes.
     SyncState {
         url: Option<String>,
         position_seconds: f64,
@@ -29,11 +29,13 @@ pub struct ClienteWs {
 }
 
 impl ClienteWs {
+    /// Envía un evento de control asociado al usuario indicado.
     pub fn enviar(&self, sender_id: Uuid, evento: EventoControl) {
         let _ = self.tx_envio.send(MensajeWs { sender_id, evento });
     }
 }
 
+/// Abre una conexión WebSocket y crea canales de envío y recepción.
 pub async fn conectar(
     session_id: Uuid,
     puerto: u16,
