@@ -397,11 +397,12 @@ impl eframe::App for RustTuneApp {
                     .map(|rect| rect.width())
                     .unwrap_or(306.0)
             });
-            let height = if self.panel_abierto {
-                SKIN_HEIGHT + FRAME_HEIGHT
+            let panel_height = if self.panel_abierto {
+                SKIN_HEIGHT
             } else {
-                PLAYER_HEIGHT + FRAME_HEIGHT
+                PLAYER_HEIGHT
             };
+            let height = panel_height + FRAME_HEIGHT;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
             self.altura_panel_aplicada = self.panel_abierto;
         }
@@ -2796,6 +2797,14 @@ mod skin_tests {
         assert_eq!(
             escala_responsiva(eframe::egui::vec2(306.0, 118.0), PLAYER_HEIGHT),
             1.0
+        );
+        assert!(
+            (escala_responsiva(
+                eframe::egui::vec2(306.0 * 1.3, 118.0 * 1.3),
+                PLAYER_HEIGHT
+            ) - 1.3)
+                .abs()
+                < 0.01
         );
     }
 
