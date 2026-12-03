@@ -308,11 +308,15 @@ impl Default for RustTuneApp {
 
 impl RustTuneApp {
     // ===== Configuración inicial de la interfaz =====
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &egui::Context, error_configuracion: Option<String>) -> Self {
         let font_error = skin::configurar_fuente_times_new_roman(ctx).err();
         let mut app = Self::default();
         if let Some(rep) = &app.reproductor {
             rep.set_volume(app.volumen);
+        }
+        if let Some(error) = error_configuracion {
+            eprintln!("{error}");
+            app.mensaje_error = Some(error);
         }
         if let Some(error) = font_error {
             eprintln!("{error}");

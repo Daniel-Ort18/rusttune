@@ -1,5 +1,5 @@
 // ===== Preparación de herramientas externas =====
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use yt_dlp::Downloader;
 
 /// Guarda las rutas locales de yt-dlp y ffmpeg.
@@ -9,10 +9,52 @@ pub struct RutasBinarios {
     pub ffmpeg: PathBuf,
 }
 
+/// Devuelve y crea la carpeta de datos específica del usuario.
+pub fn directorio_datos() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/share").into_os_string())
+        })
+        .ok_or_else(|| "No se encontró una carpeta de datos del usuario".to_string())?;
+    let directorio = PathBuf::from(base).join("RustTune");
+    std::fs::create_dir_all(&directorio)
+        .map_err(|e| format!("No se pudo crear {}: {e}", directorio.display()))?;
+    Ok(directorio)
+}
+
+/// Carga configuración instalada o, durante desarrollo, el archivo local.
+pub fn cargar_configuracion() -> Result<(), String> {
+    let configuracion_instalada = directorio_datos()?.join(".env");
+    if configuracion_instalada.is_file() {
+        dotenv::from_path(&configuracion_instalada)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "No se pudo cargar {}: {e}",
+                    configuracion_instalada.display()
+                )
+            })
+    } else if Path::new(".env").is_file() {
+        dotenv::dotenv()
+            .map(|_| ())
+            .map_err(|e| format!("No se pudo cargar la configuración local: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Descarga yt-dlp y ffmpeg cuando aún no están disponibles localmente.
 pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
-    let libs_dir = PathBuf::from("libs");
-    let output_dir = PathBuf::from("output");
+    let data_dir = directorio_datos()?;
+    let libs_dir = data_dir.join("libs");
+    let output_dir = data_dir.join("output");
+    for directorio in [&libs_dir, &output_dir] {
+        std::fs::create_dir_all(directorio)
+            .map_err(|e| format!("No se pudo crear {}: {e}", directorio.display()))?;
+    }
 
     // ===== Descarga o preparación de binarios =====
     let _downloader = Downloader::with_new_binaries(&libs_dir, &output_dir)

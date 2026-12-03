@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // ===== Inicio y configuración global =====
 mod app;
 mod db;
@@ -20,8 +22,8 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 
 // ===== Arranque de la interfaz =====
 fn main() -> eframe::Result<()> {
-    // Carga configuración local antes de inicializar servicios y ventanas.
-    dotenv::dotenv().ok();
+    // Carga configuración del usuario o del entorno de desarrollo.
+    let error_configuracion = setup::cargar_configuracion().err();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -34,6 +36,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RustTune",
         options,
-        Box::new(|cc| Ok(Box::new(RustTuneApp::new(&cc.egui_ctx)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RustTuneApp::new(
+                &cc.egui_ctx,
+                error_configuracion,
+            )))
+        }),
     )
 }
