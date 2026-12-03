@@ -122,6 +122,58 @@ impl RustTuneApp {
         }
     }
 
+    pub(super) fn eliminar_sesion(&mut self, session_id: Uuid) {
+        if self.rx_eliminar_sesion.is_some() {
+            return;
+        }
+        let (Some(sb), Some(host_id)) = (self.supabase.clone(), self.usuario_id) else {
+            return;
+        };
+        if !self
+            .mis_sesiones
+            .iter()
+            .any(|session| session.id == session_id && session.host_id == host_id)
+        {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let result = sb
+                .eliminar_sesion(session_id, host_id)
+                .await
+                .map(|()| session_id);
+            let _ = tx.send(result);
+        });
+        self.rx_eliminar_sesion = Some(rx);
+    }
+
+    pub(super) fn poll_eliminar_sesion(&mut self) {
+        let Some(rx) = &self.rx_eliminar_sesion else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(session_id)) => {
+                self.mis_sesiones.retain(|session| session.id != session_id);
+                self.sesion_confirmar_eliminacion = None;
+                self.rx_eliminar_sesion = None;
+                if self.session_id_actual == Some(session_id) {
+                    self.desconectar_ws();
+                }
+                self.rx_listar_sesiones = None;
+                self.ultimo_poll_sesiones = None;
+            }
+            Ok(Err(error)) => {
+                self.mensaje_error = Some(format!("Error eliminando sesión: {error}"));
+                self.rx_eliminar_sesion = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_eliminar_sesion = None;
+            }
+        }
+    }
+
     pub(super) fn poll_ws(&mut self) {
         self.poll_conexion_ws();
         let mut eventos = Vec::new();

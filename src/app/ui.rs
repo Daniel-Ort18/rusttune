@@ -43,6 +43,7 @@ impl eframe::App for RustTuneApp {
         self.poll_sesiones_resultado();
         self.poll_aceptar_invitacion();
         self.poll_rechazar_invitacion();
+        self.poll_eliminar_sesion();
         self.sync_periodico_host();
         ctx.request_repaint_after(Duration::from_millis(250));
 
@@ -1067,6 +1068,52 @@ impl RustTuneApp {
                     let es_host = Some(s.host_id) == self.usuario_id;
                     self.conectar_al_ws(s.id, es_host);
                 }
+                if Some(s.host_id) == self.usuario_id
+                    && self.sesion_confirmar_eliminacion != Some(s.id)
+                    && ui
+                        .add_enabled(
+                            self.rx_eliminar_sesion.is_none(),
+                            egui::Button::new("ELIMINAR"),
+                        )
+                        .clicked()
+                {
+                    self.sesion_confirmar_eliminacion = Some(s.id);
+                }
+            });
+            if self.sesion_confirmar_eliminacion == Some(s.id) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("¿ELIMINAR?")
+                            .color(egui::Color32::from_rgb(220, 48, 54)),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.rx_eliminar_sesion.is_none(),
+                            egui::Button::new(
+                                egui::RichText::new("CONFIRMAR")
+                                    .color(egui::Color32::from_rgb(220, 48, 54)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.eliminar_sesion(s.id);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.rx_eliminar_sesion.is_none(),
+                            egui::Button::new("CANCELAR"),
+                        )
+                        .clicked()
+                    {
+                        self.sesion_confirmar_eliminacion = None;
+                    }
+                });
+            }
+        }
+        if self.rx_eliminar_sesion.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("ELIMINANDO SESIÓN...");
             });
         }
     }

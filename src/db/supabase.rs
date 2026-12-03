@@ -172,6 +172,30 @@ impl SupabaseClientWrapper {
         self.manejar_respuesta(resp, "SELECT sessions").await
     }
 
+    /// Elimina una sesión si el usuario indicado es su anfitrión.
+    pub async fn eliminar_sesion(&self, session_id: Uuid, host_id: Uuid) -> Result<(), String> {
+        let url = format!(
+            "{}?id=eq.{}&host_id=eq.{}",
+            self.endpoint("shared_sessions"),
+            session_id,
+            host_id
+        );
+        let resp = self
+            .request(self.http.delete(url))
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .map_err(|e| format!("Error de red al eliminar sesión: {e}"))?;
+
+        let rows: Vec<SharedSession> = self
+            .manejar_respuesta(resp, "DELETE shared_sessions")
+            .await?;
+        if rows.is_empty() {
+            return Err("No se encontró la sesión o no eres su anfitrión".to_string());
+        }
+        Ok(())
+    }
+
     /// Lista invitaciones pendientes dirigidas al usuario.
     pub async fn listar_invitaciones_pendientes(&self, user_id: Uuid) -> Result<Vec<SharedSession>, String> {
         let url = format!(
