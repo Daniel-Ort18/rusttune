@@ -2,9 +2,9 @@
 use crate::db::models::{MediaItem, Playlist};
 use futures::stream::TryStreamExt;
 use mongodb::{
+    Client, Collection,
     bson::{doc, oid::ObjectId},
     options::ClientOptions,
-    Client, Collection,
 };
 use std::time::Duration;
 
@@ -88,6 +88,62 @@ impl MongoClient {
             .map_err(|e| format!("Error al obtener media: {e}"))
     }
 
+    /// Devuelve el catálogo multimedia completo, ordenado por título.
+    pub async fn listar_medias(&self) -> Result<Vec<MediaItem>, String> {
+        let cursor = self
+            .media_collection()
+            .find(doc! {})
+            .await
+            .map_err(|e| format!("Error al consultar el catálogo multimedia: {e}"))?;
+        let mut medias: Vec<MediaItem> = cursor
+            .try_collect()
+            .await
+            .map_err(|e| format!("Error al recolectar el catálogo multimedia: {e}"))?;
+        medias.sort_by(|a, b| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase()));
+        Ok(medias)
+    }
+
+    /// Actualiza los campos editables de un medio.
+    pub async fn actualizar_media(
+        &self,
+        id: &ObjectId,
+        titulo: &str,
+        url_original: &str,
+    ) -> Result<(), String> {
+        let resultado = self
+            .media_collection()
+            .update_one(
+                doc! { "_id": id },
+                doc! { "$set": { "titulo": titulo, "url_original": url_original } },
+            )
+            .await
+            .map_err(|e| format!("Error al actualizar media: {e}"))?;
+        if resultado.matched_count == 0 {
+            return Err("Elemento multimedia no encontrado".to_string());
+        }
+        Ok(())
+    }
+
+    /// Elimina un medio y todas las referencias a este en listas.
+    pub async fn eliminar_media(&self, id: &ObjectId) -> Result<(), String> {
+        self.playlist_collection()
+            .update_many(
+                doc! { "media_ids": id },
+                doc! { "$pull": { "media_ids": id } },
+            )
+            .await
+            .map_err(|e| format!("Error al quitar referencias de listas: {e}"))?;
+        let resultado = self
+            .media_collection()
+            .delete_one(doc! { "_id": id })
+            .await
+            .map_err(|e| format!("Error al eliminar media: {e}"))?;
+        if resultado.deleted_count == 0 {
+            return Err("Elemento multimedia no encontrado".to_string());
+        }
+        Ok(())
+    }
+
     // ===== Operaciones de listas de reproducción =====
 
     /// Inserta una lista y devuelve el identificador generado.
@@ -145,7 +201,8 @@ impl MongoClient {
         &self,
         playlist_id: &ObjectId,
         media_id: &ObjectId,
-    ) -> Result<(), String> {
+        eliminar_si_huerfana: bool,
+    ) -> Result<bool, String> {
         let resultado = self
             .playlist_collection()
             .update_one(
@@ -157,15 +214,61 @@ impl MongoClient {
         if resultado.matched_count == 0 {
             return Err("Playlist no encontrada".to_string());
         }
-        Ok(())
+        if resultado.modified_count == 0 {
+            return Ok(false);
+        }
+        if !eliminar_si_huerfana {
+            return Ok(false);
+        }
+        self.eliminar_media_si_huerfana(media_id).await
     }
 
-    /// Elimina una lista mediante su identificador.
-    pub async fn eliminar_playlist(&self, id: &ObjectId) -> Result<(), String> {
-        self.playlist_collection()
+    /// Elimina una lista y opcionalmente los medios que queden sin referencias.
+    pub async fn eliminar_playlist(
+        &self,
+        id: &ObjectId,
+        eliminar_huerfanos: bool,
+    ) -> Result<usize, String> {
+        let playlist = self
+            .playlist_collection()
+            .find_one(doc! { "_id": id })
+            .await
+            .map_err(|e| format!("Error al buscar playlist: {e}"))?
+            .ok_or_else(|| "Playlist no encontrada".to_string())?;
+        let resultado = self
+            .playlist_collection()
             .delete_one(doc! { "_id": id })
             .await
             .map_err(|e| format!("Error al eliminar playlist: {e}"))?;
-        Ok(())
+        if resultado.deleted_count == 0 {
+            return Err("Playlist no encontrada".to_string());
+        }
+        if !eliminar_huerfanos {
+            return Ok(0);
+        }
+        let mut eliminados = 0;
+        for media_id in playlist.media_ids {
+            if self.eliminar_media_si_huerfana(&media_id).await? {
+                eliminados += 1;
+            }
+        }
+        Ok(eliminados)
+    }
+
+    async fn eliminar_media_si_huerfana(&self, media_id: &ObjectId) -> Result<bool, String> {
+        let referencias = self
+            .playlist_collection()
+            .count_documents(doc! { "media_ids": media_id })
+            .await
+            .map_err(|e| format!("Error al comprobar referencias de media: {e}"))?;
+        if referencias > 0 {
+            return Ok(false);
+        }
+        let resultado = self
+            .media_collection()
+            .delete_one(doc! { "_id": media_id })
+            .await
+            .map_err(|e| format!("Error al eliminar media huérfana: {e}"))?;
+        Ok(resultado.deleted_count > 0)
     }
 }

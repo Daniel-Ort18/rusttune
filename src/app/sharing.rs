@@ -302,15 +302,47 @@ impl RustTuneApp {
     }
 
     pub(super) fn conectar_al_ws(&mut self, session_id: Uuid, es_host: bool) {
+        let Some(supabase) = self.supabase.clone() else {
+            self.mensaje_error = Some("Supabase no está conectado.".into());
+            return;
+        };
+        let server_url = if self.ws_usar_local {
+            self.asegurar_servidor_local();
+            format!("ws://127.0.0.1:{}", self.ws_local_port)
+        } else {
+            let url = self.ws_dominio_url.trim();
+            if !url.starts_with("wss://") {
+                self.mensaje_error = Some("La URL del dominio debe comenzar con wss://.".into());
+                return;
+            }
+            url.to_string()
+        };
         self.es_host = es_host;
         let (tx, rx) = mpsc::channel();
         crate::runtime().spawn(async move {
-            let r = crate::shared::client::conectar(session_id, 3000).await;
+            let r = async {
+                let token = supabase.access_token().await?;
+                crate::shared::client::conectar(session_id, &server_url, &token).await
+            }
+            .await;
             let _ = tx.send(r);
         });
         self.rx_conexion_ws = Some(rx);
         self.session_id_actual = Some(session_id);
         self.estado_ws = EstadoWs::Conectando;
+    }
+
+    pub(super) fn asegurar_servidor_local(&mut self) {
+        if self.ws_local_server_started {
+            return;
+        }
+        let port = self.ws_local_port;
+        crate::runtime().spawn(async move {
+            if let Err(error) = crate::shared::server::iniciar_servidor(port).await {
+                eprintln!("Error servidor WebSocket local: {error}");
+            }
+        });
+        self.ws_local_server_started = true;
     }
 
     pub(super) fn poll_conexion_ws(&mut self) {
@@ -412,30 +444,43 @@ impl RustTuneApp {
             return;
         };
         let username = self.username_input.trim().to_string();
-        if username.is_empty() {
+        let email = self.email_input.trim().to_string();
+        let password = self.password_input.clone();
+        if email.is_empty() || password.is_empty() || (self.modo_registro && username.is_empty()) {
+            self.mensaje_error = Some(
+                "Completa correo y contraseña; el nombre es obligatorio al registrarte.".into(),
+            );
             return;
         }
+        let modo_registro = self.modo_registro;
         let (tx, rx) = mpsc::channel();
         crate::runtime().spawn(async move {
-            let r = async {
-                if let Some(u) = sb.buscar_usuario_por_username(&username).await? {
-                    return Ok::<Uuid, String>(u.id);
-                }
-                match sb.insertar_usuario(&username).await {
-                    Ok(id) => Ok(id),
-                    Err(_) => {
-                        if let Some(u) = sb.buscar_usuario_por_username(&username).await? {
-                            Ok(u.id)
-                        } else {
-                            Err("No se pudo crear ni encontrar".to_string())
-                        }
-                    }
-                }
-            }
-            .await;
+            let r = if modo_registro {
+                sb.registrar_cuenta(&email, &password, &username).await
+            } else {
+                sb.iniciar_sesion(&email, &password, &username)
+                    .await
+                    .map(Some)
+            };
             let _ = tx.send(r);
         });
         self.rx_usuario = Some(rx);
         self.estado_usuario = EstadoUsuario::Registrando;
+        self.mensaje_error = None;
+    }
+
+    pub(super) fn cerrar_sesion_usuario(&mut self) {
+        if let Some(supabase) = &self.supabase {
+            supabase.cerrar_sesion();
+        }
+        self.desconectar_ws();
+        self.usuario_id = None;
+        self.username_input.clear();
+        self.email_input.clear();
+        self.password_input.clear();
+        self.mis_sesiones.clear();
+        self.invitaciones_pendientes.clear();
+        self.estado_usuario = EstadoUsuario::SinIdentificar;
+        self.ultimo_poll_sesiones = None;
     }
 }

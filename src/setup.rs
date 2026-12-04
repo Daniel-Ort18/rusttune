@@ -1,5 +1,6 @@
 // ===== Preparación de herramientas externas =====
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use yt_dlp::Downloader;
 
 /// Guarda las rutas locales de yt-dlp y ffmpeg.
@@ -56,10 +57,30 @@ pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
             .map_err(|e| format!("No se pudo crear {}: {e}", directorio.display()))?;
     }
 
+    let yt_dlp_danado = encontrar_binario(&libs_dir, "yt-dlp")
+        .and_then(|path| validar_yt_dlp(&path).err().map(|error| (path, error)));
+    if let Some((path, error)) = &yt_dlp_danado {
+        std::fs::remove_file(path).map_err(|remove_error| {
+            format!(
+                "yt-dlp no funciona ({error}) y no se pudo reemplazar {}: {remove_error}",
+                path.display()
+            )
+        })?;
+    }
+
     // ===== Descarga o preparación de binarios =====
     let _downloader = Downloader::with_new_binaries(&libs_dir, &output_dir)
         .await
-        .map_err(|e| format!("Error al preparar los binarios: {e}"))?
+        .map_err(|e| {
+            if let Some((path, error)) = &yt_dlp_danado {
+                format!(
+                    "yt-dlp no funcionaba ({error}); no se pudo descargar un reemplazo para {}: {e}",
+                    path.display()
+                )
+            } else {
+                format!("Error al preparar los binarios: {e}")
+            }
+        })?
         .build()
         .await
         .map_err(|e| format!("Error al construir el Downloader: {e}"))?;
@@ -70,10 +91,32 @@ pub async fn preparar_binarios() -> Result<RutasBinarios, String> {
     let ffmpeg_path = encontrar_binario(&libs_dir, "ffmpeg")
         .ok_or_else(|| format!("No se encontró ffmpeg en {:?}", libs_dir))?;
 
+    validar_yt_dlp(&yt_dlp_path)?;
+
     Ok(RutasBinarios {
         yt_dlp: yt_dlp_path,
         ffmpeg: ffmpeg_path,
     })
+}
+
+fn validar_yt_dlp(path: &Path) -> Result<(), String> {
+    let output = Command::new(path)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("no se pudo ejecutar {}: {error}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{} terminó con {}: {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+    if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+        return Err(format!("{} no devolvió una versión válida", path.display()));
+    }
+    Ok(())
 }
 
 /// Busca un ejecutable en la carpeta indicada y sus subcarpetas inmediatas.

@@ -30,6 +30,7 @@ impl RustTuneApp {
                 self.mongo_listo = true;
                 self.rx_mongo = None;
                 self.cargar_playlists();
+                self.cargar_medias_catalogo();
             }
             Ok(Err(e)) => {
                 self.mensaje_error = Some(format!("Error: {e}"));
@@ -64,9 +65,16 @@ impl RustTuneApp {
     pub(super) fn poll_usuario(&mut self) {
         let Some(rx) = &self.rx_usuario else { return };
         match rx.try_recv() {
-            Ok(Ok(id)) => {
-                self.usuario_id = Some(id);
+            Ok(Ok(Some(user))) => {
+                self.usuario_id = Some(user.id);
+                self.username_input = user.username;
+                self.password_input.clear();
                 self.estado_usuario = EstadoUsuario::Identificado;
+                self.mensaje_error = None;
+                self.rx_usuario = None;
+            }
+            Ok(Ok(None)) => {
+                self.password_input.clear();
                 self.rx_usuario = None;
             }
             Ok(Err(e)) => {

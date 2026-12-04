@@ -1,9 +1,9 @@
 // ===== Estados y estructura principal de la aplicación =====
 use crate::db::models::{MediaItem, Playlist};
 use crate::db::mongo::MongoClient;
-use crate::db::supabase::{SharedSession, SupabaseClientWrapper};
-use crate::media::{descargar_audio, obtener_metadatos, AudioDescargado, Reproductor};
-use crate::setup::{preparar_binarios, RutasBinarios};
+use crate::db::supabase::{SharedSession, SupabaseClientWrapper, User};
+use crate::media::{AudioDescargado, Reproductor, descargar_audio, obtener_metadatos};
+use crate::setup::{RutasBinarios, preparar_binarios};
 use crate::shared::client::{ClienteWs, EventoControl, MensajeWs};
 use eframe::egui;
 use mongodb::bson::oid::ObjectId;
@@ -23,6 +23,7 @@ mod ui;
 enum OrigenCarga {
     Local,
     Remoto,
+    Biblioteca,
 }
 
 #[derive(PartialEq, Debug)]
@@ -55,7 +56,11 @@ enum PanelTab {
     Cuenta,
 }
 
-fn siguiente_estado_pestana(actual: PanelTab, abierta: bool, destino: PanelTab) -> (PanelTab, bool) {
+fn siguiente_estado_pestana(
+    actual: PanelTab,
+    abierta: bool,
+    destino: PanelTab,
+) -> (PanelTab, bool) {
     if abierta && actual == destino {
         (actual, false)
     } else {
@@ -122,8 +127,8 @@ pub struct RustTuneApp {
     rx_cargar_media_playlist: Option<Receiver<Result<MediaItem, String>>>,
 
     // ===== Preferencias de reproducción =====
-    volumen: f32, // Volumen del reproductor entre silencio y máximo.
-    shuffle: bool, // Activa la selección aleatoria de canciones.
+    volumen: f32,                    // Volumen del reproductor entre silencio y máximo.
+    shuffle: bool,                   // Activa la selección aleatoria de canciones.
     modo_repeticion: ModoRepeticion, // Define cuándo repetir la canción o lista.
 
     // ===== Preparación de herramientas multimedia =====
@@ -143,9 +148,12 @@ pub struct RustTuneApp {
 
     // ===== Identidad y registro del usuario =====
     username_input: String,
+    email_input: String,
+    password_input: String,
+    modo_registro: bool,
     usuario_id: Option<Uuid>,
     estado_usuario: EstadoUsuario,
-    rx_usuario: Option<Receiver<Result<Uuid, String>>>,
+    rx_usuario: Option<Receiver<Result<Option<User>, String>>>,
 
     // ===== Sesiones y comunicación WebSocket =====
     cliente_ws: Option<ClienteWs>,
@@ -155,6 +163,10 @@ pub struct RustTuneApp {
     estado_ws: EstadoWs,
     es_host: bool,
     last_sync: Option<Instant>,
+    ws_usar_local: bool,
+    ws_local_port: u16,
+    ws_local_server_started: bool,
+    ws_dominio_url: String,
     session_id_input: String,
     guest_username_input: String,
     rx_crear_sesion: Option<Receiver<Result<Uuid, String>>>,
@@ -163,22 +175,31 @@ pub struct RustTuneApp {
     // ===== Listas de reproducción =====
     playlists: Vec<Playlist>,
     rx_playlists: Option<Receiver<Result<Vec<Playlist>, String>>>,
+    medias_catalogo: Vec<MediaItem>,
+    rx_medias_catalogo: Option<Receiver<Result<Vec<MediaItem>, String>>>,
+    media_seleccionada_catalogo: Option<ObjectId>,
     rx_crear_playlist: Option<Receiver<Result<ObjectId, String>>>,
     rx_agregar_a_playlist: Option<Receiver<Result<(), String>>>,
-    rx_eliminar_playlist: Option<Receiver<Result<(), String>>>,
+    rx_eliminar_playlist: Option<Receiver<(ObjectId, Result<usize, String>)>>,
+    playlist_confirmar_eliminacion: Option<ObjectId>,
     nueva_playlist_nombre: String,
     nueva_playlist_desc: String,
     playlist_seleccionada: Option<ObjectId>,
     ultimo_media_id: Option<ObjectId>,
-    rx_media_insertado: Option<Receiver<Result<ObjectId, String>>>,
+    rx_media_insertado: Option<Receiver<(String, Result<ObjectId, String>)>>,
     nueva_url_playlist: String,
     rx_agregar_por_url: Option<Receiver<Result<ObjectId, String>>>,
+    media_edicion: Option<(ObjectId, String, String)>,
+    rx_actualizar_media: Option<Receiver<(ObjectId, Result<(), String>)>>,
+    media_confirmar_eliminacion: Option<ObjectId>,
+    rx_eliminar_media: Option<Receiver<(ObjectId, Result<(), String>)>>,
 
     // ===== Canciones de lista y eliminación individual =====
     medias_playlist_actual: Vec<(ObjectId, String)>,
     medias_playlist_id: Option<ObjectId>,
     rx_medias_playlist: Option<Receiver<(ObjectId, Result<Vec<(ObjectId, String)>, String>)>>,
-    rx_quitar_de_playlist: Option<Receiver<Result<(), String>>>,
+    rx_quitar_de_playlist: Option<Receiver<((ObjectId, ObjectId), Result<bool, String>)>>,
+    quitar_media_confirmacion: Option<(ObjectId, ObjectId)>,
 
     // ===== Sesiones compartidas e invitaciones =====
     mis_sesiones: Vec<SharedSession>,
@@ -195,6 +216,7 @@ pub struct RustTuneApp {
     panel_tab: PanelTab,
     panel_abierto: bool,
     altura_panel_aplicada: bool,
+    biblioteca_abierta: bool,
 }
 
 impl Default for RustTuneApp {
@@ -202,11 +224,29 @@ impl Default for RustTuneApp {
     fn default() -> Self {
         let reproductor = Reproductor::nuevo().ok();
 
-        crate::runtime().spawn(async {
-            if let Err(e) = crate::shared::server::iniciar_servidor(3000).await {
-                eprintln!("Error servidor WebSocket: {e}");
-            }
-        });
+        let ws_url = std::env::var("RUSTTUNE_WS_URL").unwrap_or_default();
+        let ws_usar_local = ws_url.is_empty()
+            || ws_url.starts_with("ws://127.0.0.1")
+            || ws_url.starts_with("ws://localhost")
+            || ws_url.starts_with("ws://[::1]");
+        let ws_local_port = std::env::var("RUSTTUNE_WS_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .or_else(|| {
+                if ws_usar_local {
+                    reqwest::Url::parse(&ws_url).ok().and_then(|url| url.port())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(3000);
+        if ws_usar_local {
+            crate::runtime().spawn(async move {
+                if let Err(error) = crate::shared::server::iniciar_servidor(ws_local_port).await {
+                    eprintln!("Error servidor WebSocket: {error}");
+                }
+            });
+        }
 
         let (tx_setup, rx_setup) = mpsc::channel();
         thread::spawn(move || {
@@ -216,7 +256,8 @@ impl Default for RustTuneApp {
         let (tx_mongo, rx_mongo) = mpsc::channel();
         thread::spawn(move || {
             let r = crate::runtime().block_on(async {
-                let uri = std::env::var("MONGODB_URI").map_err(|_| "Falta MONGODB_URI".to_string())?;
+                let uri =
+                    std::env::var("MONGODB_URI").map_err(|_| "Falta MONGODB_URI".to_string())?;
                 MongoClient::conectar(&uri).await
             });
             let _ = tx_mongo.send(r);
@@ -262,6 +303,9 @@ impl Default for RustTuneApp {
             rx_supabase: Some(rx_sb),
             supabase: None,
             username_input: String::new(),
+            email_input: String::new(),
+            password_input: String::new(),
+            modo_registro: true,
             usuario_id: None,
             estado_usuario: EstadoUsuario::SinIdentificar,
             rx_usuario: None,
@@ -272,15 +316,23 @@ impl Default for RustTuneApp {
             estado_ws: EstadoWs::Desconectado,
             es_host: false,
             last_sync: None,
+            ws_usar_local,
+            ws_local_port,
+            ws_local_server_started: ws_usar_local,
+            ws_dominio_url: if ws_usar_local { String::new() } else { ws_url },
             session_id_input: String::new(),
             guest_username_input: String::new(),
             rx_crear_sesion: None,
             rx_invitar_guest: None,
             playlists: Vec::new(),
             rx_playlists: None,
+            medias_catalogo: Vec::new(),
+            rx_medias_catalogo: None,
+            media_seleccionada_catalogo: None,
             rx_crear_playlist: None,
             rx_agregar_a_playlist: None,
             rx_eliminar_playlist: None,
+            playlist_confirmar_eliminacion: None,
             nueva_playlist_nombre: String::new(),
             nueva_playlist_desc: String::new(),
             playlist_seleccionada: None,
@@ -288,10 +340,15 @@ impl Default for RustTuneApp {
             rx_media_insertado: None,
             nueva_url_playlist: String::new(),
             rx_agregar_por_url: None,
+            media_edicion: None,
+            rx_actualizar_media: None,
+            media_confirmar_eliminacion: None,
+            rx_eliminar_media: None,
             medias_playlist_actual: Vec::new(),
             medias_playlist_id: None,
             rx_medias_playlist: None,
             rx_quitar_de_playlist: None,
+            quitar_media_confirmacion: None,
             mis_sesiones: Vec::new(),
             invitaciones_pendientes: Vec::new(),
             rx_listar_sesiones: None,
@@ -306,6 +363,7 @@ impl Default for RustTuneApp {
             panel_tab: PanelTab::Reproduccion,
             panel_abierto: false,
             altura_panel_aplicada: false,
+            biblioteca_abierta: false,
         }
     }
 }
@@ -329,4 +387,3 @@ impl RustTuneApp {
         app
     }
 }
-

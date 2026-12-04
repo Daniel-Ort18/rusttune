@@ -1,15 +1,26 @@
 // ===== Cliente WebSocket y eventos de control =====
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::header::AUTHORIZATION},
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "tipo")]
 pub enum EventoControl {
-    Play { posicion_segundos: f64 },
-    Pause { posicion_segundos: f64 },
-    Seek { posicion_segundos: f64 },
-    TrackChange { url: String },
+    Play {
+        posicion_segundos: f64,
+    },
+    Pause {
+        posicion_segundos: f64,
+    },
+    Seek {
+        posicion_segundos: f64,
+    },
+    TrackChange {
+        url: String,
+    },
     /// Sincroniza pista, posición y reproducción entre participantes.
     SyncState {
         url: Option<String>,
@@ -38,10 +49,16 @@ impl ClienteWs {
 /// Abre una conexión WebSocket y crea canales de envío y recepción.
 pub async fn conectar(
     session_id: Uuid,
-    puerto: u16,
+    server_url: &str,
+    access_token: &str,
 ) -> Result<(ClienteWs, std::sync::mpsc::Receiver<MensajeWs>), String> {
-    let url = format!("ws://127.0.0.1:{puerto}/ws/{session_id}");
-    let (ws_stream, _) = connect_async(&url)
+    let mut request = crear_request(session_id, server_url)?;
+    let authorization = format!("Bearer {access_token}")
+        .parse()
+        .map_err(|error| format!("No se pudo construir la autorización WebSocket: {error}"))?;
+    request.headers_mut().insert(AUTHORIZATION, authorization);
+
+    let (ws_stream, _) = connect_async(request)
         .await
         .map_err(|e| format!("No se pudo conectar al servidor WebSocket: {e}"))?;
 
@@ -74,4 +91,37 @@ pub async fn conectar(
     });
 
     Ok((ClienteWs { tx_envio }, rx_recv))
+}
+
+fn crear_request(
+    session_id: Uuid,
+    server_url: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
+    let url = format!("{}/ws/{session_id}", server_url.trim_end_matches('/'));
+    let request = url
+        .into_client_request()
+        .map_err(|error| format!("URL WebSocket inválida: {error}"))?;
+    let host = request.uri().host().unwrap_or_default();
+    if request.uri().scheme_str() == Some("ws")
+        && !matches!(host, "127.0.0.1" | "localhost" | "::1")
+    {
+        return Err("Las conexiones WebSocket públicas deben usar wss://.".into());
+    }
+    if !matches!(request.uri().scheme_str(), Some("ws" | "wss")) {
+        return Err("La URL del servidor debe usar ws:// o wss://.".into());
+    }
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_websocket_requires_tls_but_local_development_is_allowed() {
+        let session_id = Uuid::nil();
+        assert!(crear_request(session_id, "ws://example.com").is_err());
+        assert!(crear_request(session_id, "wss://example.com").is_ok());
+        assert!(crear_request(session_id, "ws://127.0.0.1:3000").is_ok());
+    }
 }

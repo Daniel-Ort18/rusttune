@@ -213,7 +213,9 @@ impl RustTuneApp {
         self.rx_descarga = Some(rx);
         self.estado = EstadoReproduccion::Descargando;
         self.mensaje_error = None;
-        self.ultimo_media_id = None;
+        if origen != OrigenCarga::Biblioteca {
+            self.ultimo_media_id = None;
+        }
         self.posicion_base = 0.0;
         self.tiempo_inicio_play = None;
         self.seek_pos = 0.0;
@@ -258,23 +260,27 @@ impl RustTuneApp {
                         }
                     }
 
-                    if matches!(origen, OrigenCarga::Local) {
-                        if let Some(mongo) = self.mongo.clone() {
-                            let url_original = self.url_input.clone();
-                            let titulo = audio.titulo.clone();
-                            let duracion = audio.duracion_segundos;
-                            let (tx_media, rx_media) = mpsc::channel();
-                            crate::runtime().spawn(async move {
-                                let item = MediaItem {
-                                    id: None,
-                                    titulo,
-                                    url_original,
-                                    duracion_segundos: duracion,
-                                    fuente: "youtube".to_string(),
-                                };
-                                let _ = tx_media.send(mongo.insertar_media(item).await);
-                            });
-                            self.rx_media_insertado = Some(rx_media);
+                    if matches!(origen, OrigenCarga::Local | OrigenCarga::Biblioteca) {
+                        if origen == OrigenCarga::Local {
+                            if let Some(mongo) = self.mongo.clone() {
+                                let url_original = self.url_input.clone();
+                                let titulo = audio.titulo.clone();
+                                let duracion = audio.duracion_segundos;
+                                let url_guardada = url_original.clone();
+                                let (tx_media, rx_media) = mpsc::channel();
+                                crate::runtime().spawn(async move {
+                                    let item = MediaItem {
+                                        id: None,
+                                        titulo,
+                                        url_original: url_guardada.clone(),
+                                        duracion_segundos: duracion,
+                                        fuente: "youtube".to_string(),
+                                    };
+                                    let _ = tx_media
+                                        .send((url_guardada, mongo.insertar_media(item).await));
+                                });
+                                self.rx_media_insertado = Some(rx_media);
+                            }
                         }
                         if self.estado_ws == EstadoWs::Conectado {
                             let url = self.url_input.clone();

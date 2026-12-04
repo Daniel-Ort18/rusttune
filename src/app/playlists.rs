@@ -2,6 +2,195 @@
 use super::*;
 
 impl RustTuneApp {
+    pub(super) fn cargar_medias_catalogo(&mut self) {
+        let Some(mongo) = self.mongo.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let _ = tx.send(mongo.listar_medias().await);
+        });
+        self.rx_medias_catalogo = Some(rx);
+    }
+
+    pub(super) fn poll_medias_catalogo(&mut self) {
+        let Some(rx) = &self.rx_medias_catalogo else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(medias)) => {
+                if self
+                    .media_seleccionada_catalogo
+                    .is_some_and(|id| !medias.iter().any(|media| media.id == Some(id)))
+                {
+                    self.media_seleccionada_catalogo = None;
+                    self.media_confirmar_eliminacion = None;
+                }
+                self.medias_catalogo = medias;
+                self.rx_medias_catalogo = None;
+            }
+            Ok(Err(error)) => {
+                self.mensaje_error = Some(format!("Error cargando el catálogo: {error}"));
+                self.rx_medias_catalogo = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_medias_catalogo = None;
+            }
+        }
+    }
+
+    pub(super) fn reproducir_media_catalogo(&mut self, media_id: ObjectId) {
+        let Some(media) = self
+            .medias_catalogo
+            .iter()
+            .find(|media| media.id == Some(media_id))
+            .cloned()
+        else {
+            self.mensaje_error = Some("El medio ya no está en el catálogo.".into());
+            self.cargar_medias_catalogo();
+            return;
+        };
+        self.playlist_reproduciendo = None;
+        self.indice_reproduciendo = 0;
+        self.ultimo_media_id = Some(media_id);
+        self.url_input = media.url_original;
+        self.iniciar_descarga(OrigenCarga::Biblioteca);
+    }
+
+    pub(super) fn actualizar_media(
+        &mut self,
+        media_id: ObjectId,
+        titulo: String,
+        url_original: String,
+    ) {
+        let Some(mongo) = self.mongo.clone() else {
+            self.mensaje_error = Some("MongoDB no está conectado.".into());
+            return;
+        };
+        let titulo = titulo.trim().to_string();
+        let url_original = url_original.trim().to_string();
+        if titulo.is_empty() || url_original.is_empty() {
+            self.mensaje_error = Some("El título y la URL no pueden estar vacíos.".into());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let result = mongo
+                .actualizar_media(&media_id, &titulo, &url_original)
+                .await;
+            let _ = tx.send((media_id, result));
+        });
+        self.rx_actualizar_media = Some(rx);
+    }
+
+    pub(super) fn poll_actualizar_media(&mut self) {
+        let Some(rx) = &self.rx_actualizar_media else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((media_id, Ok(()))) => {
+                if self
+                    .media_edicion
+                    .as_ref()
+                    .is_some_and(|(editing_id, _, _)| *editing_id == media_id)
+                {
+                    self.media_edicion = None;
+                }
+                self.rx_actualizar_media = None;
+                self.mensaje_error = None;
+                self.cargar_medias_catalogo();
+                if let Some(playlist_id) = self.medias_playlist_id {
+                    self.cargar_medias_de_playlist(playlist_id);
+                }
+            }
+            Ok((_, Err(error))) => {
+                self.mensaje_error = Some(format!("Error actualizando medio: {error}"));
+                self.rx_actualizar_media = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_actualizar_media = None;
+            }
+        }
+    }
+
+    pub(super) fn eliminar_media(&mut self, media_id: ObjectId) {
+        let Some(mongo) = self.mongo.clone() else {
+            self.mensaje_error = Some("MongoDB no está conectado.".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::runtime().spawn(async move {
+            let result = mongo.eliminar_media(&media_id).await;
+            let _ = tx.send((media_id, result));
+        });
+        self.rx_eliminar_media = Some(rx);
+    }
+
+    pub(super) fn poll_eliminar_media(&mut self) {
+        let Some(rx) = &self.rx_eliminar_media else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((media_id, Ok(()))) => {
+                self.media_confirmar_eliminacion = None;
+                if self.media_seleccionada_catalogo == Some(media_id) {
+                    self.media_seleccionada_catalogo = None;
+                }
+                self.rx_eliminar_media = None;
+                self.mensaje_error = None;
+                if let Some(playlist_id) = self.medias_playlist_id {
+                    self.ajustar_reproduccion_tras_quitar_media(playlist_id, media_id);
+                }
+                if self.cancion_actual_id() == Some(media_id) {
+                    self.salir_de_playlist();
+                    self.ultimo_media_id = None;
+                }
+                for playlist in &mut self.playlists {
+                    playlist.media_ids.retain(|id| *id != media_id);
+                }
+                self.medias_playlist_actual
+                    .retain(|(id, _)| *id != media_id);
+                self.cargar_medias_catalogo();
+                self.cargar_playlists();
+                if let Some(playlist_id) = self.medias_playlist_id {
+                    self.cargar_medias_de_playlist(playlist_id);
+                }
+            }
+            Ok((_, Err(error))) => {
+                self.mensaje_error = Some(format!("Error eliminando medio: {error}"));
+                self.rx_eliminar_media = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.rx_eliminar_media = None;
+            }
+        }
+    }
+
+    fn ajustar_reproduccion_tras_quitar_media(
+        &mut self,
+        playlist_id: ObjectId,
+        media_id: ObjectId,
+    ) {
+        if self.playlist_reproduciendo != Some(playlist_id) {
+            return;
+        }
+        let Some(indice_eliminado) = self
+            .medias_playlist_actual
+            .iter()
+            .position(|(id, _)| *id == media_id)
+        else {
+            return;
+        };
+        if indice_eliminado == self.indice_reproduciendo {
+            self.salir_de_playlist();
+        } else if indice_eliminado < self.indice_reproduciendo {
+            self.indice_reproduciendo -= 1;
+        }
+    }
+
     pub(super) fn cancion_actual_id(&self) -> Option<ObjectId> {
         if let Some(playlist_id) = self.playlist_reproduciendo {
             if self.medias_playlist_id == Some(playlist_id) {
@@ -155,13 +344,15 @@ impl RustTuneApp {
         }
     }
 
-    pub(super) fn eliminar_playlist(&mut self, id: ObjectId) {
+    pub(super) fn confirmar_eliminar_playlist(&mut self, id: ObjectId, limpiar_huerfanos: bool) {
         let Some(mongo) = self.mongo.clone() else {
+            self.mensaje_error = Some("MongoDB no está conectado.".into());
             return;
         };
         let (tx, rx) = mpsc::channel();
         crate::runtime().spawn(async move {
-            let _ = tx.send(mongo.eliminar_playlist(&id).await);
+            let result = mongo.eliminar_playlist(&id, limpiar_huerfanos).await;
+            let _ = tx.send((id, result));
         });
         self.rx_eliminar_playlist = Some(rx);
     }
@@ -171,17 +362,26 @@ impl RustTuneApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(())) => {
-                if self.playlist_reproduciendo == self.playlist_seleccionada {
+            Ok((playlist_id, Ok(eliminados))) => {
+                if self.playlist_reproduciendo == Some(playlist_id) {
                     self.salir_de_playlist();
                 }
-                self.playlist_seleccionada = None;
-                self.medias_playlist_actual.clear();
-                self.medias_playlist_id = None;
+                if self.playlist_seleccionada == Some(playlist_id) {
+                    self.playlist_seleccionada = None;
+                    self.medias_playlist_actual.clear();
+                    self.medias_playlist_id = None;
+                }
+                self.playlist_confirmar_eliminacion = None;
                 self.rx_eliminar_playlist = None;
                 self.cargar_playlists();
+                self.cargar_medias_catalogo();
+                if eliminados > 0 {
+                    self.mensaje_error = Some(format!(
+                        "Lista eliminada; se limpiaron {eliminados} medios huérfanos."
+                    ));
+                }
             }
-            Ok(Err(e)) => {
+            Ok((_, Err(e))) => {
                 self.mensaje_error = Some(format!("Error: {e}"));
                 self.rx_eliminar_playlist = None;
             }
@@ -197,12 +397,15 @@ impl RustTuneApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(id)) => {
-                self.ultimo_media_id = Some(id);
+            Ok((url, Ok(id))) => {
+                if self.url_input == url {
+                    self.ultimo_media_id = Some(id);
+                }
                 self.rx_media_insertado = None;
+                self.cargar_medias_catalogo();
             }
-            Ok(Err(e)) => {
-                eprintln!("Error guardando media: {e}");
+            Ok((_, Err(e))) => {
+                self.mensaje_error = Some(format!("No se pudo guardar el medio: {e}"));
                 self.rx_media_insertado = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -320,17 +523,22 @@ impl RustTuneApp {
         }
     }
 
-    pub(super) fn quitar_de_playlist(&mut self, playlist_id: ObjectId, media_id: ObjectId) {
+    pub(super) fn confirmar_quitar_de_playlist(
+        &mut self,
+        playlist_id: ObjectId,
+        media_id: ObjectId,
+        eliminar_si_huerfana: bool,
+    ) {
         let Some(mongo) = self.mongo.clone() else {
+            self.mensaje_error = Some("MongoDB no está conectado.".into());
             return;
         };
         let (tx, rx) = mpsc::channel();
         crate::runtime().spawn(async move {
-            let _ = tx.send(
-                mongo
-                    .quitar_media_de_playlist(&playlist_id, &media_id)
-                    .await,
-            );
+            let result = mongo
+                .quitar_media_de_playlist(&playlist_id, &media_id, eliminar_si_huerfana)
+                .await;
+            let _ = tx.send(((playlist_id, media_id), result));
         });
         self.rx_quitar_de_playlist = Some(rx);
     }
@@ -340,14 +548,33 @@ impl RustTuneApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(())) => {
+            Ok(((playlist_id, media_id), Ok(eliminada))) => {
+                if self.quitar_media_confirmacion == Some((playlist_id, media_id)) {
+                    self.quitar_media_confirmacion = None;
+                }
+                self.ajustar_reproduccion_tras_quitar_media(playlist_id, media_id);
+                if let Some(playlist) = self
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.id == Some(playlist_id))
+                {
+                    playlist.media_ids.retain(|id| *id != media_id);
+                }
+                if self.medias_playlist_id == Some(playlist_id) {
+                    self.medias_playlist_actual
+                        .retain(|(id, _)| *id != media_id);
+                }
                 self.rx_quitar_de_playlist = None;
                 self.cargar_playlists();
+                if eliminada {
+                    self.cargar_medias_catalogo();
+                    self.mensaje_error = Some("Medio huérfano eliminado del catálogo.".into());
+                }
                 if let Some(pid) = self.playlist_seleccionada {
                     self.cargar_medias_de_playlist(pid);
                 }
             }
-            Ok(Err(e)) => {
+            Ok((_, Err(e))) => {
                 self.mensaje_error = Some(format!("Error eliminando canción: {e}"));
                 self.rx_quitar_de_playlist = None;
             }
